@@ -1,0 +1,99 @@
+namespace motionforge
+
+// All geometry is in metres, all time in seconds. A column is one strand
+// for hair, or one longitudinal strip of a two-dimensional fabric.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Goal {
+    tip_rms_m: f32
+    max_strain: f32
+    max_penetration_m: f32
+    max_travel_m: f32
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Job {
+    version: u64
+    kind: str
+    rows: u64
+    cols: u64
+    spheres: u64
+    frames: u64
+    warmup: u64
+    fps: u64
+    responses: Vec<f32>
+    goal: Goal
+}
+
+@derive(Copy,std.Json)
+pub struct Peak { value: f32, frame: u64, point: u64 }
+
+@derive(std.Json)
+pub struct Trial {
+    response: f32
+    passed: bool
+    tip_rms_m: f32
+    strain: Peak
+    penetration_m: Peak
+    travel_m: Peak
+    pin_error_m: Peak
+}
+
+pub fn maximum(a:Peak,value:f32,frame:u64,point:u64) -> Peak {
+    if value > a.value { return Peak { value,frame,point } }
+    a
+}
+
+pub fn stride(j:Job) -> u64 { 3*j.cols*j.rows+3+4*j.spheres }
+
+pub fn dimensions(j:Job) -> str {
+    if j.version != 1 { return "version must be 1" }
+    if j.kind != "banner" && j.kind != "hair" && j.kind != "coat" { return "kind must be banner, hair or coat" }
+    if j.rows < 2 || j.rows > 512 || j.cols < 1 || j.cols > 512 { return "rows must be 2..512 and cols 1..512" }
+    if j.kind != "hair" && j.cols < 2 { return "cloth needs at least two columns" }
+    if j.spheres > 128 { return "spheres must be 0..128" }
+    if j.frames < 1 || j.frames > 100000 || j.warmup >= j.frames { return "frames must be 1..100000 and warmup smaller than frames" }
+    if j.frames*stride(j) > 32000000 { return "split the job into smaller grids or shorter clips (128 MB per drive)" }
+    if j.fps < 20 || j.fps > 120 { return "fps must be 20..120" }
+    if j.responses.is_empty() || j.responses.len() > 12 { return "provide 1..12 candidate responses" }
+    for value in j.responses {
+        if !(value >= 0.1 && value <= 4.0) { return "responses must be 0.1..4.0" }
+    }
+    let g = j.goal
+    for limit in [g.tip_rms_m,g.max_strain,g.max_penetration_m,g.max_travel_m] {
+        if !(limit >= 0.0 && limit <= 1000.0) { return "goal values must be finite and between 0 and 1000" }
+    }
+    ""
+}
+
+pub fn validate(j:Job,b:[u8],fabric:[u8]) -> str {
+    let count = j.rows*j.cols
+    let width = stride(j)
+    if b.len() != 4*width*j.frames { return "drive.f32 expected ${4*width*j.frames} bytes, got ${b.len()}" }
+    if fabric.len() != count*8 { return "material.f32 expected ${count*8} bytes, got ${fabric.len()}" }
+    for i in 0..count {
+        let mass = scalar(fabric,i*2+1)
+        let stiffness = scalar(fabric,i*2)
+        if !(mass >= 0.000000001 && mass <= 1000.0) { return "material.f32 point $i needs positive mass (1e-9..1000 kg)" }
+        if !(stiffness >= 0.0 && stiffness <= 10000000.0) { return "material.f32 point $i needs stiffness in 0..1e7 N/m" }
+        for r in j.responses {
+            if i >= j.cols && r*std.f32.sqrt(stiffness/mass) > 210.0 {
+                return "point $i response $r exceeds 210 rad/s, reduce response or stiffness"
+            }
+        }
+        let x = read3(b,3*i)
+        if i >= j.cols && norm(sub(x,read3(b,3*(i-j.cols)))) < 0.00001 { return "collapsed longitudinal edge at point $i in frame 0" }
+        if j.kind != "hair" && i%j.cols > 0 && norm(sub(x,read3(b,3*(i-1)))) < 0.00001 { return "collapsed transverse edge at point $i in frame 0" }
+    }
+    for k in 0..j.frames {
+        for i in 0..width {
+            let v = scalar(b,k*width+i)
+            if !(v >= -10000.0 && v <= 10000.0) { return "drive.f32 frame $k scalar $i must be finite within +/-10000" }
+            if i >= count*3+3 && (i-count*3-3)%4 == 3 && v <= 0.0 {
+                return "drive.f32 frame $k scalar $i needs a positive sphere radius"
+            }
+        }
+    }
+    ""
+}

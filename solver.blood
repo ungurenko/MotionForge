@@ -1,0 +1,202 @@
+namespace motionforge
+
+pub struct Bake { result: std.bytes.Bytes, trial: Trial }
+
+pub fn steps(j:Job) -> u64 { (300+j.fps-1)/j.fps }
+
+// The banner profile retains the calibrated response at 300 Hz. Garments
+// and hair use inverse point masses normalised by the mean free mass.
+pub fn project(mut p:Vec<V>,e:Link,lambda:f32,w:Vec<f32>,factor:f32) -> f32 {
+    let mass = w[e.a]+w[e.b]
+    if mass == 0.0 { return 0.0 }
+    let d = sub(p[e.b],p[e.a])
+    let r = norm(d)
+    if r < 0.0000001 { return 0.0 }
+    let alpha = e.softness*factor
+    let dl = (e.rest-r-alpha*lambda)/(mass+alpha)
+    let delta = dl/r
+    p[e.b] = advance(p[e.b],d,delta*w[e.b])
+    if w[e.a] > 0.0 { p[e.a] = advance(p[e.a],d,-delta*w[e.a]) }
+    lambda+dl
+}
+
+pub fn body_step(p:Vec<V>,v:V,i:u64,air:V,h:f32,cols:u64,hair:bool) -> V {
+    let wind = sub(air,v)
+    let along = sub(p[if i+cols < p.len() { i+cols } else { i }],p[i-cols])
+    let gravity = vec(0.0,0.0,-9.81)
+    let load = gravity
+    if hair {
+        // Cross-flow on a guide. A flow parallel to a straight lock has
+        // little projected area and does not inflate it like a sail.
+        let axis = unit(along)
+        let flow = advance(wind,axis,-dot(axis,wind))
+        load = advance(gravity,flow,0.72*std.f32.min(norm(flow),10.0))
+    } else {
+        let across = sub(p[if i%cols+1 < cols { i+1 } else { i }],p[if i%cols > 0 { i-1 } else { i }])
+        let normal = unit(cross(along,across))
+        let pressure = std.f32.clamp(dot(normal,wind),-12.0,12.0)
+        load = advance(gravity,normal,1.35*pressure*std.f32.abs(pressure))
+        load = advance(load,wind,0.085*std.f32.min(norm(wind),12.0))
+    }
+    advance(advance(p[i],v,h),load,h*h)
+}
+
+// Friction opposes slip relative to the moving collider. Its impulse
+// cannot exceed mu times the change in normal velocity from impact.
+pub fn contact_velocity(v:V,incoming:V,surface:V,n:V,mu:f32) -> V {
+    let relative = sub(v,surface)
+    let normal = dot(relative,n)
+    let impulse = std.f32.max(0.0,-dot(sub(incoming,surface),n))
+    let tangential = advance(relative,n,-normal)
+    let slip = norm(tangential)
+    let scale = std.f32.min(1.0,mu*impulse/std.f32.max(slip,0.0000001))
+    advance(advance(v,n,-std.f32.min(normal,0.0)),tangential,-scale)
+}
+
+pub fn solve(j:Job,b:[u8],fabric:[u8],response:f32) -> Bake {
+    let cols = j.cols
+    let count = j.rows*cols
+    let width = stride(j)
+    let hair = j.kind == "hair"
+    let banner = j.kind == "banner"
+    let p:Vec<V> = []
+    let mass:f32 = 0.0
+    for i in 0..count {
+        p.push(read3(b,i*3))
+        if i >= cols { mass += scalar(fabric,i*2+1) }
+    }
+    mass /= (count-cols).to_f32()
+    let weights = Vec.filled<f32>(count,0.0)
+    let frequency = Vec.filled<f32>(count,0.0)
+    for i in cols..count {
+        weights[i] = if banner { 1.0 } else { mass/scalar(fabric,i*2+1) }
+        frequency[i] = response*std.f32.sqrt(scalar(fabric,2*i)/scalar(fabric,2*i+1))
+    }
+    let q = p.clone()
+    let v = Vec.filled<V>(count,vec(0.0,0.0,0.0))
+    let centres = Vec.filled<V>(j.spheres,vec(0.0,0.0,0.0))
+    let radii = Vec.filled<f32>(j.spheres,0.0)
+    let links = weave(p,cols,hair)
+    let l = Vec.filled<f32>(links.len(),0.0)
+    let out = std.bytes.Bytes.with_capacity((j.frames-j.warmup)*count*12)
+    let substeps = steps(j)
+    let dt = 1.0/j.fps.to_f32()
+    let h = dt/substeps.to_f32()
+    let ratio = (j.fps*substeps).to_f32()/300.0
+    let zero = Peak { value:0.0,frame:0,point:0 }
+    let strain = zero
+    let penetration = zero
+    let travel = zero
+    let pins = zero
+    let sum:f32 = 0.0
+    for k in 0..j.frames {
+        let cur = width*k
+        let prev = if k > 0 { cur-width } else { 0 }
+        for tick in 1..=substeps {
+            let t = tick.to_f32()/substeps.to_f32()
+            let air = lerp(read3(b,prev+count*3),read3(b,cur+count*3),t)
+            for i in 0..cols { q[i] = lerp(read3(b,prev+i*3),read3(b,cur+i*3),t) }
+            for n in 0..j.spheres {
+                let idx = count*3+3+n*4
+                centres[n] = lerp(read3(b,prev+idx),read3(b,cur+idx),t)
+                let old = scalar(b,prev+idx+3)
+                radii[n] = old+(scalar(b,cur+idx+3)-old)*t+0.006
+            }
+            for i in cols..count {
+                let x = if banner { predict(p,v[i],i,air,h,cols) } else { body_step(p,v[i],i,air,h,cols,hair) }
+                let omega = frequency[i]
+                if omega > 0.0 {
+                    let driver = lerp(read3(b,prev+i*3),read3(b,cur+i*3),t)
+                    let dv = sub(read3(b,cur+i*3),read3(b,prev+i*3))
+                    let relative = advance(v[i],dv,-j.fps.to_f32())
+                    x = advance(x,sub(driver,x),h*h*omega*omega)
+                    x = advance(x,relative,-0.83*h*h*omega)
+                }
+                q[i] = x
+            }
+            if banner {
+                for a in cols..count {
+                    if a+cols < count { flex(mut q,a-cols,a,a+cols,cols) }
+                    if a%cols > 0 && a%cols+1 < cols { flex(mut q,a-1,a,a+1,cols) }
+                }
+            }
+            for m in 0..links.len() { l[m] = 0.0 }
+            for sweep in 0..7 {
+                for m in 0..links.len() {
+                    let ix = if sweep%2 == 0 { m } else { links.len()-m-1 }
+                    l[ix] = project(mut q,links[ix],l[ix],weights,ratio*ratio)
+                }
+                for i in cols..count {
+                    let x = q[i]
+                    for n in 0..j.spheres { x = outside(x,centres[n],radii[n]) }
+                    q[i] = x
+                }
+            }
+            for i in 0..count {
+                let speed = advance(vec(0.0,0.0,0.0),sub(q[i],p[i]),1.0/h)
+                if !banner && i >= cols {
+                    for n in 0..j.spheres {
+                        let d = sub(q[i],centres[n])
+                        if dot(d,d) <= (radii[n]+0.000001)*(radii[n]+0.000001) {
+                            let idx = count*3+3+n*4
+                            let delta = sub(read3(b,cur+idx),read3(b,prev+idx))
+                            let surface = advance(vec(0.0,0.0,0.0),delta,j.fps.to_f32())
+                            speed = contact_velocity(speed,v[i],surface,unit(d),if hair { 0.18 } else { 0.32 })
+                        }
+                    }
+                }
+                v[i] = speed
+                p[i] = q[i]
+            }
+        }
+        if k >= j.warmup {
+            let frame = k-j.warmup
+            for i in 0..count {
+                let pt = p[i]
+                out.push_u32_le(pt.x.to_bits())
+                out.push_u32_le(pt.y.to_bits())
+                out.push_u32_le(pt.z.to_bits())
+                let d = sub(pt,read3(b,cur+3*i))
+                travel = maximum(travel,norm(d),frame,i)
+                if i < cols { pins = maximum(pins,norm(d),frame,i) }
+                if i+cols >= count { sum += dot(d,d) }
+                for n in 0..j.spheres {
+                    penetration = maximum(penetration,radii[n]-norm(sub(pt,centres[n])),frame,i)
+                }
+            }
+            for e in links {
+                if e.softness < 0.1 {
+                    let length = norm(sub(p[e.a],p[e.b]))
+                    strain = maximum(strain,std.f32.abs(length/e.rest-1.0),frame,e.b)
+                }
+            }
+        }
+    }
+    let tip = std.f32.sqrt(sum/((j.frames-j.warmup)*cols).to_f32())
+    let passed = strain.value <= j.goal.max_strain && travel.value <= j.goal.max_travel_m &&
+        penetration.value <= j.goal.max_penetration_m && pins.value < 0.00001
+    Bake { result:move out,trial:Trial { response,passed,tip_rms_m:tip,strain,penetration_m:penetration,travel_m:travel,pin_error_m:pins } }
+}
+
+test "cloth mass shares strain and preserves centre of mass" {
+    let p:Vec<V> = [vec(0.0,0.0,0.0),vec(3.0,0.0,0.0)]
+    let _ = project(mut p,Link {a:0,b:1,rest:1.0,softness:0.0},0.0,[1.0,0.5],1.0)
+    assert std.f32.abs(p[1].x-p[0].x-1.0) < 0.000001
+    assert std.f32.abs(p[0].x+2.0*p[1].x-6.0) < 0.000001
+}
+test "hair guides do not cross-link independent locks" {
+    let p = Vec.filled<V>(20,vec(0.0,0.0,0.0))
+    let links = weave(p,5,true)
+    assert links.len() == 25
+    for e in links { assert e.a%5 == e.b%5 }
+}
+test "no slip impulse on a passenger moving with the collider" {
+    let v = vec(3.0,1.0,0.0)
+    let w = contact_velocity(v,v,v,vec(1.0,0.0,0.0),0.3)
+    assert norm(sub(v,w)) < 0.000001
+}
+test "friction has the correct sign and is capped by the impact" {
+    let v = vec(-2.0,3.0,0.0)
+    let w = contact_velocity(v,v,vec(0.0,0.0,0.0),vec(1.0,0.0,0.0),0.25)
+    assert w.x == 0.0 && w.y == 2.5
+}

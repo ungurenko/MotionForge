@@ -1,0 +1,108 @@
+namespace motionforge
+
+@derive(std.Json)
+pub struct Report {
+    version: str
+    status: str
+    input_sha256: str
+    output_sha256: str
+    frames: u64
+    points: u64
+    selected: u64
+    trials: Vec<Trial>
+    next: str
+}
+
+pub fn error(code:str,hint:str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"status\":\"error\",\"code\":\"$code\",\"hint\":${std.json.encode(hint)}}\n")?
+    2
+}
+
+pub fn run(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() || (args.len() == 1 && (args[0] == "schema" || args[0] == "--help")) {
+        std.sys.Stdio.write_out(schema())?
+        return 0
+    }
+    let planning = args[0] == "plan"
+    if !(planning && args.len() == 2 || args[0] == "solve" && (args.len() == 3 || args.len() == 4)) {
+        return error("usage","Use schema, plan JOB_DIR or solve JOB_DIR NEW_DIR [expected_input_sha256]")?
+    }
+    let dir = args[1]
+    let source = std.sys.Fs.read_regular_bounded("$dir/job.json",65536) catch {
+        _ => { return error("job_io","Provide readable job.json up to 64 KiB")? }
+    }
+    let j = std.json.decode_bytes<Job>(source.view_of()) catch {
+        bad => { return error("job_json",bad.format())? }
+    }
+    let issue = dimensions(j)
+    if !issue.is_empty() { return error("job_shape",issue)? }
+    let drive = std.sys.Fs.read_regular_bounded("$dir/drive.f32",128000000) catch {
+        _ => { return error("drive_io","Provide drive.f32 in the job directory (max 128 MB)")? }
+    }
+    let fabric = std.sys.Fs.read_regular_bounded("$dir/material.f32",2097152) catch {
+        _ => { return error("material_io","Provide material.f32 in the job directory (max 2 MiB)")? }
+    }
+    let bad = validate(j,drive.view_of(),fabric.view_of())
+    if !bad.is_empty() { return error("input",bad)? }
+    let recipe = std.enc.hex_32(std.crypto.sha256(std.json.encode(j)))
+    let motion = std.enc.hex_32(std.crypto.sha256(drive.view_of()))
+    let props = std.enc.hex_32(std.crypto.sha256(fabric.view_of()))
+    let key = std.enc.hex_32(std.crypto.sha256("motionforge:0.1.0:$recipe:$motion:$props"))
+    let frames = j.frames-j.warmup
+    let points = j.rows*j.cols
+    if planning {
+        std.sys.Stdio.write_out("{\"status\":\"ready\",\"input_sha256\":\"$key\",\"frames\":$frames,\"points\":$points,\"candidates\":${j.responses.len()},\"substeps\":${steps(j)},\"output_bytes\":${frames*points*12}}\n")?
+        return 0
+    }
+    if args.len() == 4 && key != args[3] {
+        return error("stale","The inputs differ from the approved plan. Plan the job again")?
+    }
+    let out = args[2]
+    if std.sys.Fs.exists(out)? { return error("exists","Choose a fresh output directory")? }
+    let trials:Vec<Trial> = []
+    let best = std.bytes.Bytes.new()
+    let selected:u64 = 0
+    let score:f32 = 0.0
+    let passed = false
+    for r in j.responses {
+        let bake = solve(j,drive.view_of(),fabric.view_of(),r)
+        for i in 0..frames*points*3 {
+            let value = scalar(bake.result.view_of(),i)
+            if !(value >= -100000.0 && value <= 100000.0) {
+                let frame = i/(3*points)
+                let point = (i/3)%points
+                return error("unstable","Response $r diverged at frame $frame point $point. Check drive continuity and speed")?
+            }
+        }
+        let tip = bake.trial.tip_rms_m
+        if !(tip >= 0.0 && tip <= 100000.0) { return error("unstable","Check drive discontinuities and narrow the response range")? }
+        let cost = std.f32.abs(tip-j.goal.tip_rms_m)
+        if trials.is_empty() || (!passed && bake.trial.passed) || (passed == bake.trial.passed && cost < score) {
+            selected = trials.len()
+            score = cost
+            passed = bake.trial.passed
+            best = move bake.result
+        }
+        trials.push(move bake.trial)
+    }
+    let status = if passed { "ok" } else { "rejected" }
+    let next = if passed { "Inspect the peak frames before binding" } else { "Compare peaks with goal. Fix contacts or adjust responses and retry" }
+    let digest = if passed { std.enc.hex_32(std.crypto.sha256(best.view_of())) } else { "" }
+    let report = Report { version:"0.1.0",status,input_sha256:key,output_sha256:digest,frames,points,selected,trials:move trials,next }
+    let json = std.json.encode(report)
+    if passed {
+        std.sys.Fs.create_dir(out)?
+        std.sys.Fs.write_atomic("$out/points.f32",best.view_of())?
+        std.sys.Fs.write_atomic("$out/report.json",json)?
+    }
+    std.sys.Stdio.write_out(json)?
+    if passed { 0 } else { 3 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            std.sys.IoError { .. } => error("io","Check output parent, free space and write permissions")?,
+        }
+    }
+}

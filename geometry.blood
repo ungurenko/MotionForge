@@ -1,0 +1,89 @@
+namespace motionforge
+
+// Right-handed, Z up. The top row is prescribed by the driver.
+@derive(Copy)
+pub struct V { x: f32, y: f32, z: f32 }
+pub fn vec(x:f32,y:f32,z:f32) -> V { V { x,y,z } }
+pub fn sub(a:V,b:V) -> V { vec(a.x-b.x,a.y-b.y,a.z-b.z) }
+pub fn advance(a:V,b:V,t:f32) -> V { vec(a.x+b.x*t,a.y+b.y*t,a.z+b.z*t) }
+pub fn lerp(a:V,b:V,t:f32) -> V { advance(a,sub(b,a),t) }
+pub fn dot(a:V,b:V) -> f32 { a.x*b.x+a.y*b.y+a.z*b.z }
+pub fn norm(a:V) -> f32 { std.f32.sqrt(dot(a,a)) }
+pub fn cross(a:V,b:V) -> V {
+    vec(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)
+}
+pub fn unit(a:V) -> V { advance(vec(0.0,0.0,0.0),a,1.0/std.f32.max(0.0000001,norm(a))) }
+
+@derive(Copy)
+pub struct Link { a:u64, b:u64, rest:f32, softness:f32 }
+pub fn link(mut edges:Vec<Link>,p:Vec<V>,a:u64,b:u64,softness:f32) {
+    edges.push(Link { a,b,rest:norm(sub(p[a],p[b])),softness })
+}
+pub fn weave(p:Vec<V>,cols:u64,hair:bool) -> Vec<Link> {
+    let list:Vec<Link> = []
+    for i in 0..p.len() {
+        let j = i%cols
+        if i+cols < p.len() { link(mut list,p,i,i+cols,0.008) }
+        if !hair && j+1 < cols {
+            link(mut list,p,i,i+1,0.013)
+            if i+cols < p.len() {
+                link(mut list,p,i,i+cols+1,0.34)
+                link(mut list,p,i+1,i+cols,0.34)
+            }
+        }
+        // Second-neighbour spans resist folding. No links between locks.
+        if i+2*cols < p.len() { link(mut list,p,i,i+2*cols,if hair { 0.18 } else { 3.8 }) }
+        if !hair && j+2 < cols { link(mut list,p,i,i+2,4.7) }
+    }
+    list
+}
+pub fn outside(x:V,c:V,r:f32) -> V {
+    let d = sub(x,c)
+    if dot(d,d) >= r*r { return x }
+    if dot(d,d) < 0.00000001 { return advance(c,vec(0.0,-1.0,0.0),r) }
+    advance(c,unit(d),r)
+}
+pub fn scalar(b:[u8],i:u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b,i*4)) }
+pub fn read3(b:[u8],i:u64) -> V { vec(scalar(b,i),scalar(b,i+1),scalar(b,i+2)) }
+pub fn predict(p:Vec<V>,v:V,i:u64,air:V,h:f32,cols:u64) -> V {
+    let along = sub(p[if i+cols < p.len() { i+cols } else { i }],p[i-cols])
+    let across = sub(p[if i%cols+1 < cols { i+1 } else { i }],p[if i%cols > 0 { i-1 } else { i }])
+    let normal = unit(cross(along,across))
+    let wind = sub(air,v)
+    let pressure = std.f32.clamp(dot(normal,wind),-12.0,12.0)
+    let a = advance(vec(0.0,0.0,-9.81),normal,4.7*pressure*std.f32.abs(pressure))
+    let force = advance(a,wind,0.42*norm(wind))
+    advance(advance(p[i],v,h*(1.0-1.6*h)),force,h*h)
+}
+
+// Preserve the distances along warp and weft while easing sharp kinks.
+// Opposing pulls are shared between the three nodes to conserve momentum.
+pub fn flex(mut p:Vec<V>,a:u64,b:u64,c:u64,cols:u64) {
+    let v = sub(p[c],p[a])
+    let u = sub(p[b],p[a])
+    let x = advance(u,v,-std.f32.clamp(dot(u,v)/std.f32.max(dot(v,v),0.0000001),0.1,0.9))
+    let scale = 0.12
+    p[b] = advance(p[b],x,-scale)
+    if a >= cols { p[a] = advance(p[a],x,scale*0.5) }
+    p[c] = advance(p[c],x,scale*0.5)
+}
+test "contacts evacuate the body and leave distant points alone" {
+    let c = vec(1.0,0.0,0.0)
+    assert outside(vec(1.0,0.01,0.0),c,0.2).y > 0.199
+    assert outside(vec(1.0,0.4,0.0),c,0.2).y == 0.4
+}
+test "an anchored edge cannot dislodge the hoist" {
+    let p = Vec.filled<V>(12,vec(0.0,0.0,0.0))
+    p[11] = vec(2.0,0.0,0.0)
+    let w = Vec.filled<f32>(12,0.0)
+    w[11] = 1.0
+    let _ = project(mut p,Link {a:0,b:11,rest:1.0,softness:0.0},0.0,w,1.0)
+    assert p[0].x == 0.0 && p[11].x == 1.0
+}
+test "crease relaxation leaves pinned vertices fixed and reduces a kink" {
+    let p = Vec.filled<V>(13,vec(0.0,0.0,0.0))
+    p[11] = vec(1.0,0.5,0.0)
+    p[12] = vec(2.0,0.0,0.0)
+    flex(mut p,10,11,12,11)
+    assert p[10].y == 0.0 && p[11].y < 0.5 && p[12].y > 0.0
+}

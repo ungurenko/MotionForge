@@ -1,0 +1,9 @@
+/bin/
+/local/
+/outputs/
+/.blood*/
+__pycache__/
+*.pyc
+.ruff_cache/
+
+/.venv/
