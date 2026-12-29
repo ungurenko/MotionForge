@@ -23,9 +23,10 @@ pub fn run(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { std.s
         std.sys.Stdio.write_out(schema())?
         return 0
     }
+    if args.len() == 3 && args[0] == "pack-rig" { return pack_rig(args[1],args[2])? }
     let planning = args[0] == "plan"
     if !(planning && args.len() == 2 || args[0] == "solve" && (args.len() == 3 || args.len() == 4)) {
-        return error("usage","Use schema, plan JOB_DIR or solve JOB_DIR NEW_DIR [expected_input_sha256]")?
+        return error("usage","Use schema, pack-rig RIG_DIR NEW_DIR, plan JOB_DIR or solve JOB_DIR NEW_DIR [expected_input_sha256]")?
     }
     let dir = args[1]
     let source = std.sys.Fs.read_regular_bounded("$dir/job.json",65536) catch {
@@ -47,7 +48,7 @@ pub fn run(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { std.s
     let recipe = std.enc.hex_32(std.crypto.sha256(std.json.encode(j)))
     let motion = std.enc.hex_32(std.crypto.sha256(drive.view_of()))
     let props = std.enc.hex_32(std.crypto.sha256(fabric.view_of()))
-    let key = std.enc.hex_32(std.crypto.sha256("motionforge:0.1.0:$recipe:$motion:$props"))
+    let key = std.enc.hex_32(std.crypto.sha256("motionforge:0.2.0:$recipe:$motion:$props"))
     let frames = j.frames-j.warmup
     let points = j.rows*j.cols
     if planning {
@@ -88,7 +89,7 @@ pub fn run(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { std.s
     let status = if passed { "ok" } else { "rejected" }
     let next = if passed { "Inspect the peak frames before binding" } else { "Compare peaks with goal. Fix contacts or adjust responses and retry" }
     let digest = if passed { std.enc.hex_32(std.crypto.sha256(best.view_of())) } else { "" }
-    let report = Report { version:"0.1.0",status,input_sha256:key,output_sha256:digest,frames,points,selected,trials:move trials,next }
+    let report = Report { version:"0.2.0",status,input_sha256:key,output_sha256:digest,frames,points,selected,trials:move trials,next }
     let json = std.json.encode(report)
     if passed {
         std.sys.Fs.create_dir(out)?

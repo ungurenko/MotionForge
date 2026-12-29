@@ -5,9 +5,10 @@ namespace motionforge
 pub fn schema() -> str {
     r#"{
   "engine":"MotionForge",
-  "version":"0.1.0",
+  "version":"0.2.0",
   "operations":{
     "schema":{"argv":["schema"],"writes":false},
+    "pack-rig":{"argv":["pack-rig","RIG_DIR","NEW_DIR"],"writes":"rig.bytes, report.json","rig.json":{"version":2,"fps":25,"bones":["tip"],"tracks":[{"name":"idle","frames":2,"looped":true}]},"poses.f32":"track, frame, bone order, 7 floats per sample: local bind delta XYZ (m), absolute local rotation XYZW in Unity axes"},
     "plan":{"argv":["plan","JOB_DIR"],"writes":false},
     "solve":{"argv":["solve","JOB_DIR","NEW_DIR","[expected_input_sha256]"],"writes":"accepted only, fresh directory"}
   },

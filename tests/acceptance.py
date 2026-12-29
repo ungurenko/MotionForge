@@ -127,7 +127,28 @@ def test_rates(root, kind):
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     schema = call("schema")
-    assert schema["version"] == "0.1.0" and schema == call()
+    assert schema["version"] == "0.2.0" and schema == call()
+    source = root / "rig"
+    source.mkdir()
+    rig = schema["operations"]["pack-rig"]["rig.json"]
+    save(source / "rig.json", rig)
+    identity = struct.pack("<7f", 0, 0, 0, 0, 0, 0, 1)
+    for invalid in [
+        identity,
+        identity * 2 + b"x",
+        bytes(56),
+        identity + struct.pack("<f", 0.1) + identity[4:],
+    ]:
+        (source / "poses.f32").write_bytes(invalid)
+        assert call("pack-rig", source, root / "unity", expected=2)["code"] == "rig"
+        assert not (root / "unity").exists()
+    (source / "poses.f32").write_bytes(identity * 2)
+    report = call("pack-rig", source, root / "unity")
+    blob = (root / "unity/rig.bytes").read_bytes()
+    assert blob.startswith(b"MFR2") and blob.endswith(identity * 2)
+    assert report["output_sha256"] == hashlib.sha256(blob).hexdigest()
+    assert call("pack-rig", source, root / "unity", expected=2)["code"] == "exists"
+    print("rig packaging, malformed data, open loop, digest, no overwrite OK")
     for profile in ["hair", "coat", "banner"]:
         test_fixture(root, profile)
     test_errors(root)

@@ -2,7 +2,7 @@
 
 An offline secondary motion solver for AI agents, written in Blood. Give it moving attachment points, a set of candidate responses and a motion goal. It tests each candidate, rejects limit violations and returns a point cache plus the exact frames to review.
 
-**0.1.0** · [MIT](LICENSE) · CPU · [Agent workflow](AGENTS.md) · [Wire format](#job-format)
+**0.2.0** · [MIT](LICENSE) · CPU · [Agent workflow](AGENTS.md) · [Wire format](#job-format)
 
 | Profile | Model |
 | --- | --- |
@@ -36,8 +36,9 @@ A single invocation writes one JSON value to stdout. The binary embeds its own s
 | `schema` | Return the job schema, binary layout, operations and example. |
 | `plan JOB_DIR` | Read and validate all three input files. Return the input fingerprint, point count, output size and substep count without writes. |
 | `solve JOB_DIR NEW_DIR [expected_input_sha256]` | Optionally require the planned fingerprint. Evaluate all responses and write only an accepted result into a fresh directory. |
+| `pack-rig RIG_DIR NEW_DIR` | Validate prepared joint keys and emit a [Unity clip](#unity-playback) plus its digest. |
 
-Exit 0 means success. Exit 2 includes an error code and a repair hint. Exit 3 returns the measurements for rejected candidates and creates no directory. A complete run has a `report.json` written last. Check its `status`, input fingerprint and output digest before binding.
+Exit 0 means success. Exit 2 includes an error code and a repair hint. Exit 3 returns the measurements for rejected candidates and creates no directory. A complete run has a `report.json` written last. For solves, check its `status`, input fingerprint and output digest before binding. Version 0.2 uses a new plan fingerprint. Re-plan old jobs in a fresh run directory and retain the original takes.
 
 ### Optional Model Context Protocol (MCP)
 
@@ -56,6 +57,24 @@ The last line starts a stdio server. Configure your client with absolute paths f
 - `motion_variant(job, variant, goal, responses)` creates a separately validated job. The source stays intact.
 - `motion_solve(job, run, input_sha256)` requires a matching plan.
 - `motion_inspect(job, run, point, frame, radius)` checks both fingerprints and returns up to 17 samples of one point and its target.
+- `motion_pack_rig(job, run)` packages fitted joint keys in a fresh directory.
+
+## Unity playback
+
+Fit the solved points to your character's skeleton in the host exporter. Keep the primary animation unchanged. Use the character's parent space and the host clip's own frame times. The packer accepts two files in a directory.
+
+- `rig.json` lists the bones and tracks. Use the example at `operations["pack-rig"]["rig.json"]` in the schema. Each loop includes its matching endpoint.
+- `poses.f32` stores seven little-endian float32 values per key, ordered by track, then frame, then bone. Use XYZ translation relative to the bind offset in metres, followed by an absolute parent-local unit quaternion XYZW. Both use Unity axes.
+
+Run `bin/motionforge pack-rig prepared packed`. Check the SHA-256 of `packed/rig.bytes` against `packed/report.json`. Copy the bytes as a TextAsset and include [MotionForgeRig.cs](integrations/unity/MotionForgeRig.cs) in your Unity project.
+
+```cs
+var rig = MotionForge.MotionForgeRig.Read(asset.bytes);
+var track = rig.Tracks[0];
+var pose = track.Sample(phase, boneIndex);
+```
+
+Resolve bone names once. Add `pose.Offset` to the local bind position and use `pose.Rotation` as the local orientation. The reader returns System.Numerics values. Use `Key(frame, boneIndex)` when the game already interpolates its own clips. Otherwise sample by normalized phase. Looped tracks wrap and one-shots clamp. Seeking and replay require no simulation history. Cache the result at load time and keep the original clips as a fallback.
 
 ## Job format
 

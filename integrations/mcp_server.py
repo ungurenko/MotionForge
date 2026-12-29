@@ -28,7 +28,15 @@ def location(name):
     path = ROOT / name
     if path.is_symlink() or any(
         (path / leaf).is_symlink()
-        for leaf in ["job.json", "drive.f32", "material.f32", "report.json", "points.f32"]
+        for leaf in [
+            "job.json",
+            "drive.f32",
+            "material.f32",
+            "report.json",
+            "points.f32",
+            "rig.json",
+            "poses.f32",
+        ]
     ):
         raise ValueError("Keep the job and its files inside the workspace without symlinks.")
     return path
@@ -48,6 +56,15 @@ def invoke(*args):
 def motion_schema() -> dict[str, Any]:
     """Discover the engine contract, goal fields, binary layout and an example."""
     return invoke("schema")
+
+
+@server.tool()
+def motion_pack_rig(job: str, run: str) -> dict[str, Any]:
+    """Validate prepared local joint keys and package a new Unity MFR2 clip directory."""
+    try:
+        return invoke("pack-rig", location(job), location(run))
+    except (OSError, ValueError) as exc:
+        return fail("workspace", str(exc))
 
 
 @server.tool()

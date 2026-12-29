@@ -1,0 +1,101 @@
+namespace motionforge
+
+// The rig bridge takes parent-local offsets in Unity coordinates. A clip
+// spans the host's own sample times, so seeking needs no simulation history.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RigTrack { name:str, frames:u64, looped:bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rig { version:u64, fps:u64, bones:Vec<str>, tracks:Vec<RigTrack> }
+
+priv fn label(text:str) -> bool {
+    !text.trim().is_empty() && text.len() <= 255 && !text.contains("\0")
+}
+
+pub fn rig_issue(rig:Rig,keys:[u8]) -> str {
+    if rig.version != 2 || rig.fps < 1 || rig.fps > 240 { return "Use version 2 and fps 1..240" }
+    let n = rig.bones.len()
+    if n < 1 || n > 256 || rig.tracks.is_empty() || rig.tracks.len() > 256 { return "Expected 1..256 bones and tracks" }
+    for i in 0..n {
+        if !label(rig.bones[i]) { return "Invalid bone name at $i" }
+        for k in 0..i {
+            if rig.bones[i] == rig.bones[k] { return "Duplicate bone at $i" }
+        }
+    }
+    let cursor:u64 = 0
+    for i in 0..rig.tracks.len() {
+        let t = rig.tracks[i]
+        if !label(t.name) || t.frames < 2 || t.frames > 100000 { return "Invalid track name or frame count at $i" }
+        for k in 0..i {
+            if t.name == rig.tracks[k].name { return "Duplicate track at $i" }
+        }
+        let start = cursor
+        if (cursor+t.frames*n*7)*4 > keys.len() { return "Missing pose data for track $i" }
+        for frame in 0..t.frames {
+            for j in 0..n {
+                let p = read3(keys,cursor)
+                let q = read3(keys,cursor+3)
+                let w = scalar(keys,cursor+6)
+                if !(dot(p,p) <= 10000.0 && std.f32.abs(dot(q,q)+w*w-1.0) < 0.0001) {
+                    return "Invalid position or non-unit rotation at track $i frame $frame joint $j"
+                }
+                if t.looped && frame+1 == t.frames {
+                    let first = start+j*7
+                    let a = read3(keys,first+3)
+                    let b = scalar(keys,first+6)
+                    if norm(sub(p,read3(keys,first))) > 0.00001 || std.f32.abs(dot(a,q)+w*b) < 0.99999 {
+                        return "Open loop at track $i joint $j"
+                    }
+                }
+                cursor += 7
+            }
+        }
+    }
+    if cursor*4 != keys.len() { return "Trailing data in poses.f32" }
+    ""
+}
+
+pub fn rig_bytes(rig:Rig,keys:[u8]) -> std.bytes.Bytes {
+    let dst = std.bytes.Bytes.new()
+    dst.push_bytes(b"MFR2")
+    dst.push_u32_le(rig.fps.to_u32())
+    dst.push_u32_le(rig.bones.len().to_u32())
+    dst.push_u32_le(rig.tracks.len().to_u32())
+    for name in rig.bones {
+        dst.push_u32_le(name.len().to_u32())
+        dst.push_bytes(name)
+    }
+    for t in rig.tracks {
+        dst.push_u32_le(t.name.len().to_u32())
+        dst.push_bytes(t.name)
+        dst.push_u32_le(t.frames.to_u32())
+        dst.push_u32_le(if t.looped { 1 } else { 0 })
+    }
+    dst.push_bytes(keys)
+    dst
+}
+
+pub fn pack_rig(dir:str,out:str) -> u8 needs { std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.sys.Fs.read_regular_bounded("$dir/rig.json",262144) catch {
+        _ => { return error("rig_io","Expected rig.json up to 256 KiB")? }
+    }
+    let rig = std.json.decode_bytes<Rig>(src.view_of()) catch {
+        bad => { return error("rig_json",bad.format())? }
+    }
+    let data = std.sys.Fs.read_regular_bounded("$dir/poses.f32",128000000) catch {
+        _ => { return error("pose_io","Expected poses.f32 up to 128 MB")? }
+    }
+    let issue = rig_issue(rig,data.view_of())
+    if !issue.is_empty() { return error("rig",issue)? }
+    if std.sys.Fs.exists(out)? { return error("exists","Choose a fresh output directory")? }
+    let bytes = rig_bytes(rig,data.view_of())
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    let json = "{\"version\":\"0.2.0\",\"status\":\"ok\",\"format\":\"MFR2\",\"bytes\":${bytes.len()},\"tracks\":${rig.tracks.len()},\"bones\":${rig.bones.len()},\"output_sha256\":\"$digest\"}"
+    std.sys.Fs.create_dir(out)?
+    std.sys.Fs.write_atomic("$out/rig.bytes",bytes.view_of())?
+    std.sys.Fs.write_atomic("$out/report.json",json)?
+    std.sys.Stdio.write_out(json)?
+    0
+}

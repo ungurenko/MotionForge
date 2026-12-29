@@ -1,6 +1,8 @@
 """Exercise the actual MCP transport, including stale data and path confinement."""
 
 import asyncio
+import json
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -22,7 +24,7 @@ async def run():
         p = StdioServerParameters(command=sys.executable, args=args)
         async with stdio_client(p) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            assert len((await session.list_tools()).tools) == 5
+            assert len((await session.list_tools()).tools) == 6
 
             async def call(tool, **kw):
                 result = await session.call_tool("motion_" + tool, kw)
@@ -30,6 +32,13 @@ async def run():
                 return result.structuredContent
 
             assert (await call("schema"))["engine"] == "MotionForge"
+            source = root / "joints"
+            source.mkdir()
+            spec = (await call("schema"))["operations"]["pack-rig"]["rig.json"]
+            (source / "rig.json").write_text(json.dumps(spec))
+            (source / "poses.f32").write_bytes(struct.pack("<7f", 0, 0, 0, 0, 0, 0, 1) * 2)
+            result = await call("pack_rig", job="joints", run="unity")
+            assert result["format"] == "MFR2" and (root / "unity/rig.bytes").is_file()
             for bad in ["../escape", "/tmp", "alias"]:
                 assert (await call("plan", job=bad))["code"] == "workspace"
             plan = await call("plan", job="hair")
