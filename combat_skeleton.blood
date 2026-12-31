@@ -1,0 +1,207 @@
+namespace motionforge
+
+// Unit XYZW rotations, right-handed XYZ. qmul(parent, local) applies local first.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Q { x:f32, y:f32, z:f32, w:f32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CombatBone { name:str, parent:i32, offset:V, rotation:Q }
+
+@derive(Copy)
+pub struct Transform { p:V, q:Q }
+
+@derive(Copy)
+pub struct LimbPose { upper:Q, lower:Q, end:Q, point:V }
+
+pub fn qid() -> Q { Q { x:0.0,y:0.0,z:0.0,w:1.0 } }
+
+priv fn qdot(a:Q,b:Q) -> f32 { a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w }
+
+priv fn qunit(q:Q) -> Q {
+    let n = std.f32.sqrt(qdot(q,q))
+    if n < 0.0000001 { return qid() }
+    Q { x:q.x/n,y:q.y/n,z:q.z/n,w:q.w/n }
+}
+
+pub fn qmul(a:Q,b:Q) -> Q {
+    qunit(Q {
+        x:a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
+        y:a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+        z:a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,
+        w:a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z
+    })
+}
+
+pub fn qinv(a:Q) -> Q { Q { x:-a.x,y:-a.y,z:-a.z,w:a.w } }
+
+pub fn qrot(q:Q,v:V) -> V {
+    let axis = vec(q.x,q.y,q.z)
+    let t = cross(axis,v)
+    advance(advance(v,t,2.0*q.w),cross(axis,t),2.0)
+}
+
+pub fn qaxis(axis:V,radians:f32) -> Q {
+    if norm(axis) < 0.0000001 { return qid() }
+    let u = unit(axis)
+    let s = std.f32.sin(0.5*radians)
+    qunit(Q { x:u.x*s,y:u.y*s,z:u.z*s,w:std.f32.cos(0.5*radians) })
+}
+
+priv fn perpendicular(axis:V) -> V {
+    let basis = if std.f32.abs(axis.x) < 0.7 { vec(1.0,0.0,0.0) } else { vec(0.0,1.0,0.0) }
+    unit(cross(axis,basis))
+}
+
+pub fn qfrom(a:V,b:V) -> Q {
+    if norm(a) < 0.0000001 || norm(b) < 0.0000001 { return qid() }
+    let u = unit(a)
+    let v = unit(b)
+    let c = cross(u,v)
+    let d = dot(u,v)
+    if d >= 0.0 { return qunit(Q { x:c.x,y:c.y,z:c.z,w:1.0+d }) }
+    // Avoid cancellation of 1 + dot near a half turn.
+    let s = norm(c)
+    if s < 0.0000001 {
+        let n = perpendicular(u)
+        return Q { x:n.x,y:n.y,z:n.z,w:0.0 }
+    }
+    let k = (1.0-d)/s
+    qunit(Q { x:c.x*k,y:c.y*k,z:c.z*k,w:s })
+}
+
+pub fn qblend(a:Q,b:Q,t:f32) -> Q {
+    let r = if qdot(a,b) < 0.0 { -t } else { t }
+    let l = 1.0-t
+    qunit(Q { x:l*a.x+r*b.x,y:l*a.y+r*b.y,z:l*a.z+r*b.z,w:l*a.w+r*b.w })
+}
+
+// The caller validates that every parent precedes its children.
+pub fn rest_pose(bones:Vec<CombatBone>) -> Vec<Transform> {
+    let world:Vec<Transform> = []
+    for bone in bones {
+        if bone.parent < 0 {
+            world.push(Transform { p:bone.offset,q:qunit(bone.rotation) })
+        } else {
+            let parent = world[bone.parent.to_u64()]
+            let p = advance(parent.p,qrot(parent.q,bone.offset),1.0)
+            world.push(Transform { p,q:qmul(parent.q,bone.rotation) })
+        }
+    }
+    world
+}
+
+priv fn bend_direction(axis:V,upper:V,hint:V) -> V {
+    let bend = advance(upper,axis,-dot(axis,upper))
+    if norm(bend) > 0.01*norm(upper) { return unit(bend) }
+    let side = advance(hint,axis,-dot(axis,hint))
+    if norm(side) > 0.00001 { return unit(side) }
+    perpendicular(axis)
+}
+
+// Soft IK approaches full extension asymptotically. The slope at onset is 1.
+priv fn limb_distance(d:f32,u:f32,l:f32,soft:f32) -> f32 {
+    let width = std.f32.min(soft,2.0*std.f32.min(u,l))
+    let onset = u+l-width
+    if width <= 0.0 || d <= onset { return d }
+    u+l-width*std.f32.exp((onset-d)/width)
+}
+
+// Solve in start-relative world axes. The hint is a direction, not a point.
+// Transport both bind frames with the shoulder-to-wrist or hip-to-ankle ray
+// before bending each link. This retains the rig's original twist.
+pub fn solve_limb(rest:Vec<Transform>,a:u64,b:u64,c:u64,start:V,parent_delta:Q,
+                  goal:V,end_world:Q,hint:V,soft:f32) -> LimbPose {
+    let first = sub(rest[b].p,rest[a].p)
+    let last = sub(rest[c].p,rest[b].p)
+    let u = norm(first)
+    let l = norm(last)
+    let base = qrot(parent_delta,sub(rest[c].p,rest[a].p))
+    let target = sub(goal,start)
+    if norm(sub(target,base)) <= 0.0000001 {
+        return LimbPose { upper:qmul(parent_delta,rest[a].q),lower:qmul(parent_delta,rest[b].q),
+                          end:end_world,point:goal }
+    }
+    let d = norm(target)
+    let axis = if d > 0.0000001 { unit(target) } else { unit(base) }
+    let carry = qmul(qfrom(base,axis),parent_delta)
+    let upper = qrot(carry,first)
+    let lower = qrot(carry,last)
+    let side = bend_direction(axis,upper,hint)
+    let zero = vec(0.0,0.0,0.0)
+    let distance = limb_distance(d,u,l,soft)
+    // At a coincident target there is no ray. Reuse the transported pole
+    // for the fully folded case and the rest ray for unequal link lengths.
+    let solution = if distance <= 0.0000001 && u == l {
+        Reach { bend:advance(zero,side,u),end:zero,clamped:false }
+    } else {
+        let ray = advance(zero,axis,std.f32.max(distance,0.0000001))
+        reach(zero,ray,side,u,l)
+    }
+    let swing1 = qfrom(upper,solution.bend)
+    let swing2 = qfrom(lower,sub(solution.end,solution.bend))
+    LimbPose {
+        upper:qmul(swing1,qmul(carry,rest[a].q)),
+        lower:qmul(swing2,qmul(carry,rest[b].q)),
+        end:end_world,point:advance(start,solution.end,1.0)
+    }
+}
+
+test "quaternion swings handle zero, near antiparallel and opposite signs" {
+    let x = vec(1.0,0.0,0.0)
+    let y = vec(0.0,1.0,0.0)
+    let opposite = vec(-1.0,0.0,0.0)
+    let almost = vec(-1.0,0.0001,0.0)
+    assert norm(sub(qrot(qfrom(x,opposite),x),opposite)) < 0.000001
+    assert norm(sub(qrot(qfrom(x,almost),x),almost)) < 0.000001
+    assert qfrom(x,vec(0.0,0.0,0.0)).w == 1.0
+    let q = qaxis(vec(0.0,0.0,2.0),std.f32.HALF_PI)
+    let other = Q { x:-q.x,y:-q.y,z:-q.z,w:-q.w }
+    assert norm(sub(qrot(qblend(q,other,0.5),x),y)) < 0.000001
+    assert norm(sub(qrot(qinv(q),y),x)) < 0.000001
+}
+
+test "world binding retains nonidentity local rotations through limb solving" {
+    let x = vec(1.0,0.0,0.0)
+    let y = vec(0.0,1.0,0.0)
+    let z = vec(0.0,0.0,1.0)
+    let origin = vec(0.2,0.3,1.0)
+    let bones:Vec<CombatBone> = [
+        CombatBone { name:"upper",parent:-1,offset:origin,rotation:qaxis(z,std.f32.HALF_PI) },
+        CombatBone { name:"lower",parent:0,offset:x,rotation:qaxis(x,std.f32.HALF_PI) },
+        CombatBone { name:"end",parent:1,offset:y,rotation:qaxis(y,-0.3) }
+    ]
+    let rest = rest_pose(bones)
+    assert norm(sub(rest[1].p,advance(origin,y,1.0))) < 0.000001
+    assert norm(sub(rest[2].p,advance(rest[1].p,z,1.0))) < 0.000001
+    let idle = solve_limb(rest,0,1,2,origin,qid(),rest[2].p,rest[2].q,x,0.0)
+    assert qdot(idle.upper,rest[0].q) > 0.999999
+    assert qdot(idle.lower,rest[1].q) > 0.999999
+    let turn = qaxis(z,std.f32.HALF_PI)
+    let goal = advance(origin,vec(-0.6,0.0,0.6),1.0)
+    let pose = solve_limb(rest,0,1,2,origin,turn,goal,turn,z,0.0)
+    let joint = advance(origin,qrot(pose.upper,x),1.0)
+    let tip = advance(joint,qrot(pose.lower,y),1.0)
+    assert joint.x < origin.x-0.9 && joint.z < origin.z
+    assert norm(sub(tip,goal)) < 0.000002
+    assert norm(sub(tip,pose.point)) < 0.000002
+    assert qdot(pose.end,turn) > 0.999999
+}
+
+test "straight limb uses world hint and stays finite when fully folded" {
+    let x = vec(1.0,0.0,0.0)
+    let z = vec(0.0,0.0,1.0)
+    let zero = vec(0.0,0.0,0.0)
+    let rest:Vec<Transform> = [Transform { p:zero,q:qid() },Transform { p:x,q:qid() },
+                Transform { p:vec(2.0,0.0,0.0),q:qid() }]
+    let pose = solve_limb(rest,0,1,2,zero,qid(),x,qid(),z,0.0)
+    assert qrot(pose.upper,x).z > 0.86
+    let folded = solve_limb(rest,0,1,2,zero,qid(),zero,qid(),x,0.0)
+    let tip = advance(qrot(folded.upper,x),qrot(folded.lower,x),1.0)
+    assert norm(tip) < 0.000001 && norm(folded.point) < 0.000001
+    let far = vec(2.1,0.0,0.0)
+    let soft = solve_limb(rest,0,1,2,zero,qid(),far,qid(),z,0.2)
+    let hard = solve_limb(rest,0,1,2,zero,qid(),far,qid(),z,0.0)
+    assert hard.point.x == 2.0 && soft.point.x < 2.0 && soft.point.x > 1.9
+}

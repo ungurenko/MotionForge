@@ -1,0 +1,77 @@
+namespace motionforge
+
+// The hint is a world-space point on the desired side of the bend plane.
+// Leave end orientation (e.g. a rigid weapon or a planted sole) to the host.
+@derive(Copy,std.Json)
+pub struct Reach {
+    bend: V
+    end: V
+    clamped: bool
+}
+
+pub fn reach(start:V,target:V,hint:V,upper:f32,lower:f32) -> Reach {
+    let ray = sub(target,start)
+    let d = norm(ray)
+    let axis = unit(ray)
+    let side = sub(hint,start)
+    let pole = unit(advance(side,axis,-dot(side,axis)))
+    let shortest = std.f32.abs(upper-lower)
+    let longest = upper+lower
+    let span = std.f32.clamp(d,shortest,longest)
+    // An exactly folded or straight limb has no transverse component.
+    // Avoid amplifying a rounding error by the square root at both limits.
+    let along = if span == longest { upper }
+        else if span == shortest { if upper < lower { -upper } else { upper } }
+        else { (span*span+(upper-lower)*(upper+lower))/(2.0*span) }
+    let height = std.f32.sqrt(std.f32.max(0.0,(upper-along)*(upper+along)))
+    let bend = advance(advance(start,axis,along),pole,height)
+    Reach { bend,end:advance(start,axis,span),clamped:span != d }
+}
+
+pub fn reach_file(path:str) -> u8 needs { std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded(path,44*16384) catch {
+        _ => { return error("reach_io","Provide up to 16384 records of 11 float32 values")? }
+    }
+    let bytes = data.view_of()
+    if bytes.len() == 0 || bytes.len()%44 != 0 {
+        return error("reach_shape","Expected one or more complete 44-byte records")?
+    }
+    let poses:Vec<Reach> = []
+    for frame in 0..bytes.len()/44 {
+        let i = frame*11
+        let start = read3(bytes,i)
+        let target = read3(bytes,i+3)
+        let hint = read3(bytes,i+6)
+        let a = scalar(bytes,i+9)
+        let b = scalar(bytes,i+10)
+        if !(norm(start) <= 100.0 && norm(target) <= 100.0 && norm(hint) <= 100.0 &&
+             a >= 0.001 && a <= 10.0 && b >= 0.001 && b <= 10.0) {
+            return error("reach_input","Record $frame needs points within 100 m and lengths 0.001..10 m")?
+        }
+        let ray = sub(target,start)
+        if norm(ray) < 0.0001 || norm(cross(unit(ray),sub(hint,start))) < 0.0001 {
+            return error("reach_plane","Record $frame needs distinct endpoints and a non-collinear hint")?
+        }
+        poses.push(reach(start,target,hint,a,b))
+    }
+    std.sys.Stdio.write_out("{\"status\":\"ok\",\"poses\":${std.json.encode(poses)}}\n")?
+    0
+}
+
+test "reach preserves lengths and follows the bend hint" {
+    let start = vec(1.0,0.0,0.0)
+    let target = vec(1.0,0.0,0.5)
+    let r = reach(start,target,vec(1.0,-1.0,0.0),0.3,0.4)
+    assert !r.clamped && r.bend.y < 0.0
+    assert norm(sub(r.end,target)) < 0.000001
+    assert std.f32.abs(norm(sub(r.bend,start))-0.3) < 0.000001
+    assert std.f32.abs(norm(sub(r.end,r.bend))-0.4) < 0.000001
+}
+test "unreachable goals stop at the outer and inner limits" {
+    let a = vec(0.0,0.0,0.0)
+    let h = vec(0.0,1.0,0.0)
+    let far = reach(a,vec(3.0,0.0,0.0),h,0.25,0.5)
+    let near = reach(a,vec(0.02,0.0,0.0),h,0.25,0.5)
+    assert far.clamped && far.end.x == 0.75
+    assert near.clamped && near.end.x == 0.25 && near.bend.x == -0.25
+}

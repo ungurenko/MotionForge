@@ -1,4 +1,4 @@
-// MotionForge 0.2.0 | MIT | Runtime reader for Blood's pack-rig output.
+// MotionForge 0.2.0 | MIT | Runtime reader for pack-rig and combat clips.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -81,6 +81,26 @@ namespace MotionForge
         public Track[] Tracks { get; private set; }
 
         private MotionForgeRig() { }
+
+        // Resolve once at load time. Runtime-only joints (e.g. facial controls)
+        // keep their own animation. Never infer identity from array length.
+        public int[] MapBones(IReadOnlyList<string> skeleton)
+        {
+            if (skeleton == null) throw new ArgumentNullException(nameof(skeleton));
+            var index = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < skeleton.Count; i++)
+            {
+                string name = skeleton[i];
+                if (string.IsNullOrWhiteSpace(name) || index.ContainsKey(name))
+                    throw new ArgumentException($"Missing or duplicate joint name at {i}.", nameof(skeleton));
+                index.Add(name, i);
+            }
+            var map = new int[Bones.Length];
+            for (int i = 0; i < map.Length; i++)
+                if (!index.TryGetValue(Bones[i], out map[i]))
+                    throw new InvalidDataException($"Missing MotionForge bone '{Bones[i]}'.");
+            return map;
+        }
 
         private static void Require(bool valid)
         {

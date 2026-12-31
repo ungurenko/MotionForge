@@ -1,0 +1,202 @@
+namespace motionforge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Accent { bone:str, delay:f32, rotation:V }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Binding {
+    hips:str, spine:str, chest:str, head:str
+    arm:Vec<str>, off_arm:Vec<str>, lead_leg:Vec<str>, rear_leg:Vec<str>
+    extra_legs:Option<Vec<Vec<str>>>
+    tip:V
+    guard:Option<str>
+    accents:Option<Vec<Accent>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Attack {
+    name:str, kind:str, duration:f32, contact:f32, power:f32, aim:bool, target:V
+    curves:Option<Vec<MotionCurve>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CombatJob {
+    version:u64, fps:u64, bones:Vec<CombatBone>, binding:Option<Binding>, marker:Option<Marker>, attacks:Vec<Attack>
+}
+
+@derive(Copy)
+pub struct Chain { start:u64, mid:u64, end:u64 }
+pub struct Roles {
+    hips:u64, spine:u64, chest:u64, head:u64
+    arm:Chain, free:Chain, legs:Vec<Chain>
+}
+
+priv fn bone_id(bones:Vec<CombatBone>,name:str) -> u64 {
+    for i in 0..bones.len() { if bones[i].name == name { return i } }
+    bones.len()
+}
+
+priv fn chain_ids(bones:Vec<CombatBone>,names:Vec<str>) -> Chain {
+    Chain { start:bone_id(bones,names[0]),mid:bone_id(bones,names[1]),end:bone_id(bones,names[2]) }
+}
+
+// The contract validates every chain size before resolving names.
+pub fn combat_roles(j:CombatJob,b:Binding) -> Roles {
+    let spine = bone_id(j.bones,b.spine)
+    let legs:Vec<Chain> = []
+    if !b.lead_leg.is_empty() {
+        legs.push(chain_ids(j.bones,b.lead_leg))
+        legs.push(chain_ids(j.bones,b.rear_leg))
+        if b.extra_legs is .Some(extra) {
+            for leg in extra { legs.push(chain_ids(j.bones,leg)) }
+        }
+    }
+    Roles {
+        hips:bone_id(j.bones,b.hips),spine,
+        chest:if b.chest == "" { spine } else { bone_id(j.bones,b.chest) },
+        head:bone_id(j.bones,b.head),arm:chain_ids(j.bones,b.arm),
+        free:chain_ids(j.bones,b.off_arm),legs:move legs
+    }
+}
+
+priv fn combat_label(s:str) -> bool {
+    !s.trim().is_empty() && s.len() <= 255 && !s.contains("\0")
+}
+
+pub fn combat_steps(a:Attack,fps:u64) -> u64 {
+    std.f32.round(a.duration*fps.to_f32()).to_u64()
+}
+
+// Return the nearest animated ancestor, allowing arbitrary passive spacers.
+priv fn driver(j:CombatJob,roles:Vec<u64>,i:u64) -> u64 {
+    let p = j.bones[i].parent
+    while p >= 0 {
+        for id in roles { if id == p.to_u64() { return id } }
+        p = j.bones[p.to_u64()].parent
+    }
+    j.bones.len()
+}
+
+pub fn combat_issue(j:CombatJob) -> str {
+    let n = j.bones.len()
+    if j.version != 1 || j.fps < 24 || j.fps > 120 { return "Use version 1 and fps 24..120" }
+    if n < 1 || n > 256 || j.attacks.is_empty() || j.attacks.len() > 24 {
+        return "Use 1..256 bones and 1..24 attacks"
+    }
+    for i in 0..n {
+        let bone = j.bones[i]
+        if !combat_label(bone.name) { return "Invalid bone name at $i" }
+        for k in 0..i { if j.bones[k].name == bone.name { return "Duplicate bone at $i" } }
+        if (i == 0 && bone.parent != -1) || (i > 0 && (bone.parent < 0 || bone.parent >= i.to_i32())) {
+            return "Expected a single root (-1), parents before children, at bone $i"
+        }
+        let q = bone.rotation
+        if !(norm(bone.offset) <= 10.0 && std.f32.abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1.0) < 0.00001) {
+            return "Use metre offsets within 10 m and unit quaternions at bone $i"
+        }
+    }
+    if j.binding is .Some(b) {
+        if j.marker is .Some(_) { return "Choose either humanoid binding or keyed marker" }
+        let issue = binding_issue(j,b)
+        if issue != "" { return issue }
+    } else if j.marker is .Some(marker) {
+        if bone_id(j.bones,marker.bone) == n || !(norm(marker.tip) <= 10.0) {
+            return "A keyed attack needs an existing marker bone and a local tip within 10 m"
+        }
+    } else { return "Provide a humanoid binding or keyed marker" }
+    for i in 0..j.attacks.len() {
+        let a = j.attacks[i]
+        if !combat_label(a.name) { return "Invalid attack name at $i" }
+        for k in 0..i { if a.name == j.attacks[k].name { return "Duplicate attack name at $i" } }
+        if j.marker is .Some(_) {
+            if a.kind != "keyed" { return "A marker requires keyed attacks" }
+            let .Some(curves) = a.curves else { return "Keyed attacks require curves" }
+            let issue = curve_issue(j.bones,curves)
+            if issue != "" { return issue }
+        } else if a.curves is .Some(_) {
+            return "Use marker and kind keyed for bone curves"
+        } else if a.kind != "sweep" && a.kind != "overhead" && a.kind != "thrust" && a.kind != "command" {
+            return "Unknown attack $i. Use sweep, overhead, thrust or command"
+        }
+        if !(a.duration >= 0.4 && a.duration <= 5.0 && a.contact >= 0.30 && a.contact <= 0.70 &&
+             a.power >= 0.4 && a.power <= 1.35 && norm(a.target) <= 100.0) {
+            return "Attack $i needs duration 0.4..5 s, contact 0.3..0.7, power 0.4..1.35 and target within 100 m"
+        }
+    }
+    ""
+}
+
+priv fn binding_issue(j:CombatJob,b:Binding) -> str {
+    let n = j.bones.len()
+    let fixed = b.lead_leg.is_empty() && b.rear_leg.is_empty()
+    if b.arm.len() != 3 || b.off_arm.len() != 3 || (!fixed && (b.lead_leg.len() != 3 || b.rear_leg.len() != 3)) {
+        return "Each arm and leg needs exactly three bone names, proximal to distal"
+    }
+    if b.extra_legs is .Some(extra) {
+        if extra.len() > 6 || (fixed && !extra.is_empty()) { return "Use up to six additional legs with two primary supports" }
+        for leg in extra { if leg.len() != 3 { return "Each additional leg needs three joints" } }
+    }
+    if b.guard is .Some(mode) {
+        if mode != "free" && mode != "shield" && mode != "paired" && mode != "two_hand" { return "Use guard free, shield, paired or two_hand" }
+    }
+    if !(norm(b.tip) <= 10.0) { return "Provide a wrist-local tip within 10 m" }
+    let r = combat_roles(j,b)
+    let roles:Vec<u64> = [r.hips,r.spine,r.head]
+    if b.chest != "" { roles.push(r.chest) }
+    let limbs:Vec<Chain> = [r.arm,r.free]
+    for leg in r.legs { limbs.push(leg) }
+    for c in limbs {
+        roles.push(c.start)
+        roles.push(c.mid)
+        roles.push(c.end)
+    }
+    for i in 0..roles.len() {
+        if roles[i] >= n { return "Unknown bone in binding at role $i" }
+        for k in 0..i { if roles[i] == roles[k] { return "Each role must use a distinct bone (role $i)" } }
+    }
+    if driver(j,roles,r.hips) != n || driver(j,roles,r.spine) != r.hips ||
+        (r.chest != r.spine && driver(j,roles,r.chest) != r.spine) || driver(j,roles,r.head) != r.chest {
+        return "Check the hierarchy hips -> spine -> optional chest -> head"
+    }
+    for c in limbs {
+        let parent = if c.start == r.arm.start || c.start == r.free.start { r.chest } else { r.hips }
+        if driver(j,roles,c.start) != parent || j.bones[c.mid].parent != c.start.to_i32() || j.bones[c.end].parent != c.mid.to_i32() {
+            return "Attach arms to the upper torso and legs to hips. Limb links must be direct children (bone ${c.start})"
+        }
+        if norm(j.bones[c.mid].offset) < 0.001 || norm(j.bones[c.end].offset) < 0.001 {
+            return "Zero length limb at bone ${c.start}"
+        }
+    }
+    if b.accents is .Some(accents) {
+        if accents.len() > 16 { return "Use at most 16 accessory bones" }
+        for i in 0..accents.len() {
+            let item = accents[i]
+            let id = bone_id(j.bones,item.bone)
+            if id == n || !(item.delay >= 0.0 && item.delay <= 0.18 && norm(item.rotation) <= 45.0) {
+                return "Invalid accessory $i. Use a known bone, delay 0..0.18 and up to 45 degrees"
+            }
+            for k in 0..i {
+                if item.bone == accents[k].bone { return "Duplicate accessory at $i" }
+            }
+            for role in roles {
+                let p = role.to_i32()
+                while p >= 0 {
+                    if p.to_u64() == id { return "Accessory $i must not drive a mapped bone" }
+                    p = j.bones[p.to_u64()].parent
+                }
+            }
+        }
+    }
+    let rest = rest_pose(j.bones)
+    if std.f32.abs(rest[r.arm.start].p.x-rest[r.free.start].p.x) < 0.001 {
+        return "Separate the shoulders along X. Supply a neutral stance facing +Y"
+    }
+    for c in limbs {
+        if norm(sub(rest[c.start].p,rest[c.end].p)) < 0.001 { return "Unfold the neutral limb at bone ${c.start}" }
+    }
+    ""
+}

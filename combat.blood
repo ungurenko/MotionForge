@@ -1,0 +1,273 @@
+namespace motionforge
+
+@derive(Copy,std.Json)
+pub struct JointStep { value:f32, frame:u64, bone:u64 }
+
+@derive(std.Json)
+pub struct StrikeReport {
+    name:str, frames:u64, contact_frame:u64, contact_seconds:f32
+    tip:V, target_error_m:f32, max_foot_drift_m:f32, max_grip_error_m:f32
+    peak_tip_speed_m_s:f32, peak_frame:u64, step_degrees:JointStep, passed:bool
+}
+
+@derive(std.Json)
+pub struct CombatReport {
+    status:str, format:str, input_sha256:str, output_sha256:str
+    fps:u64, bones:u64, attacks:Vec<StrikeReport>, next:str
+}
+
+priv fn leg_solve(rest:Vec<Transform>,r:Roles,c:Chain,d:ActionPose) -> LimbPose {
+    let hip = rest[r.hips].p
+    let pivot = plus(plus(hip,d.hip_shift),qrot(d.hip,sub(rest[c.start].p,hip)))
+    solve_limb(rest,c.start,c.mid,c.end,pivot,d.hip,rest[c.end].p,rest[c.end].q,vec(0.0,1.0,0.0),0.0)
+}
+
+priv fn bind_limb(mut q:Vec<Q>,c:Chain,pose:LimbPose) {
+    q[c.start] = pose.upper
+    q[c.mid] = pose.lower
+    q[c.end] = pose.end
+}
+
+// Track the largest frame-to-frame angular change in the local keys.
+// A hemisphere change by itself is not a joint rotation.
+priv fn continuous(prev:Q,q:Q,k:u64,i:u64,mut step:JointStep) -> Q {
+    if k == 0 { return q }
+    let cosine = prev.x*q.x+prev.y*q.y+prev.z*q.z+prev.w*q.w
+    let value = 114.59156*std.f32.acos(std.f32.min(1.0,std.f32.abs(cosine)))
+    if value > step.value { step.value = value; step.frame = k; step.bone = i }
+    if cosine < 0.0 {
+        return Q { x:-q.x,y:-q.y,z:-q.z,w:-q.w }
+    }
+    q
+}
+
+// Z-up (+Y forward) to Unity. The two axis reflections preserve handedness.
+priv fn unity_key(mut keys:std.bytes.Bytes,delta:V,q:Q) {
+    for v in [-delta.x,delta.z,delta.y,-q.x,q.z,q.y,q.w] {
+        keys.push_u32_le(v.to_bits())
+    }
+}
+
+// Limit swing without removing forearm roll. Blend the correction out only
+// in the contact window of an explicit target, where the tip is prescribed.
+priv fn wrist_limit(rest:Vec<Transform>,c:Chain,pose:LimbPose,limit:f32) -> Q {
+    let line = unit(sub(rest[c.end].p,rest[c.mid].p))
+    let lower = qrot(qmul(pose.lower,qinv(rest[c.mid].q)),line)
+    let hand = qrot(qmul(pose.end,qinv(rest[c.end].q)),line)
+    let angle = std.f32.acos(std.f32.clamp(dot(lower,hand),-1.0,1.0))
+    let width:f32 = 0.26
+    if angle < limit-width { return pose.end }
+    let allowed = limit-width*std.f32.exp((limit-width-angle)/width)
+    qmul(qaxis(cross(hand,lower),angle-allowed),pose.end)
+}
+
+priv fn strike(j:CombatJob,binding:Binding,r:Roles,rest:Vec<Transform>,a:Attack,mut keys:std.bytes.Bytes) -> StrikeReport {
+    let last = combat_steps(a,j.fps)
+    let hit = std.f32.round(a.contact*last.to_f32()).to_u64()
+    let tip = binding.tip
+    let arm = r.arm
+    let off = r.free
+    let at = direct_attack(rest,r,a,tip,0.48)
+    let shield = if binding.guard is .Some(g) { g == "shield" } else { false }
+    let paired = if binding.guard is .Some(g) { g == "paired" } else { false }
+    let shared = if binding.guard is .Some(g) { g == "two_hand" } else { false }
+    let grip = qrot(qinv(rest[arm.end].q),sub(rest[off.end].p,rest[arm.end].p))
+    let cap:f32 = if paired { 0.39 } else { 0.75+0.39*std.f32.max(0.0,unit(qrot(rest[arm.end].q,tip)).z) }
+    let neutral_hit = solve_limb(rest,arm.start,arm.mid,arm.end,at.shoulder,at.chest,
+        at.wrist,at.hand,vec(0.0,-1.0,-0.5),0.11*chain_length(rest,arm))
+    let contact_hand = wrist_limit(rest,arm,neutral_hit,cap)
+    let aim = aim_weapon(at.shoulder,a.target,contact_hand,tip,norm(j.bones[arm.mid].offset),norm(j.bones[arm.end].offset))
+    let correct = qmul(aim,qinv(contact_hand))
+    let slide = sub(sub(a.target,qrot(aim,tip)),neutral_hit.point)
+    let axis = if rest[arm.start].p.x > rest[off.start].p.x { 1.0 } else { -1.0 }
+    let zero = vec(0.0,0.0,0.0)
+    let path:Vec<V> = []
+    let grip_error:f32 = 0.0
+    let drift:f32 = 0.0
+    let n = j.bones.len()
+    let world = Vec.filled<Transform>(n,Transform { p:zero,q:qid() })
+    let empty = Q { x:0.0,y:0.0,z:0.0,w:0.0 }
+    let driven = Vec.filled<Q>(n,empty)
+    let step = JointStep { value:0.0,frame:0,bone:0 }
+    let prior = Vec.filled<Q>(n,qid())
+    let turns = Vec.filled<Q>(n,qid())
+    for k in 0..=last {
+        if binding.accents is .Some(items) {
+            for item in items {
+                let index = bone_id(j.bones,item.bone)
+                turns[index] = accent_turn(item,beat_time(k,hit,last),a.power)
+            }
+        }
+        let d = direct_attack(rest,r,a,tip,beat_time(k,hit,last))
+        let w = if a.aim { d.warp } else { 0.0 }
+        let neutral_arm = solve_limb(rest,arm.start,arm.mid,arm.end,d.shoulder,d.chest,
+            d.wrist,d.hand,vec(0.0,-1.0,-0.5),0.11*chain_length(rest,arm)*d.weight)
+        let hand = qmul(qblend(qid(),correct,w),wrist_limit(rest,arm,neutral_arm,cap))
+        let goal = advance(neutral_arm.point,slide,w)
+        let secondary = qrot(hand,grip)
+        if shared {
+            // Stay just inside full extension to avoid an abrupt elbow lock.
+            let reserve = 1.0-0.017*d.weight*(1.0-w)
+            goal = shared_grip(d.shoulder,d.other,secondary,goal,
+                norm(j.bones[arm.mid].offset)*reserve,norm(j.bones[arm.end].offset)*reserve,
+                norm(j.bones[off.mid].offset)*reserve,norm(j.bones[off.end].offset)*reserve)
+        }
+        let active = solve_limb(rest,arm.start,arm.mid,arm.end,d.shoulder,d.chest,
+            goal,hand,vec(0.0,-1.0,-0.5),0.0)
+        let support = solve_limb(rest,off.start,off.mid,off.end,d.other,d.chest,
+            d.free_wrist,d.free_hand,vec(-axis,-1.0,-0.5),0.09*chain_length(rest,off)*d.weight)
+        if shared {
+            let other_hand = qmul(qmul(hand,qinv(rest[arm.end].q)),rest[off.end].q)
+            support = solve_limb(rest,off.start,off.mid,off.end,d.other,d.chest,
+                plus(goal,secondary),other_hand,vec(-axis,-1.0,-0.5),0.0)
+        } else if !shield {
+            support.end = wrist_limit(rest,off,support,if paired { 0.22 } else { 0.56 })
+        }
+        driven[r.hips] = qmul(d.hip,rest[r.hips].q)
+        driven[r.spine] = qmul(d.spine,rest[r.spine].q)
+        driven[r.chest] = qmul(d.chest,rest[r.chest].q)
+        driven[r.head] = qmul(d.gaze,rest[r.head].q)
+        bind_limb(mut driven,arm,active)
+        bind_limb(mut driven,off,support)
+        for c in r.legs { bind_limb(mut driven,c,leg_solve(rest,r,c,d)) }
+        // Reconstruct from the actual local keys, including passive spacers.
+        for i in 0..n {
+            let b = j.bones[i]
+            let parent = if b.parent < 0 { Transform { p:zero,q:qid() } } else { world[b.parent.to_u64()] }
+            let delta = if i == r.hips { qrot(qinv(parent.q),d.hip_shift) } else { zero }
+            let q = qmul(b.rotation,turns[i])
+            let dst = driven[i]
+            if k != 0 && k != last && (dst.x != 0.0 || dst.y != 0.0 || dst.z != 0.0 || dst.w != 0.0) {
+                q = qmul(qinv(parent.q),dst)
+            }
+            q = continuous(prior[i],q,k,i,mut step)
+            prior[i] = q
+            world[i] = Transform { p:plus(parent.p,qrot(parent.q,plus(b.offset,delta))),q:qmul(parent.q,q) }
+            unity_key(mut keys,delta,q)
+        }
+        let h = world[arm.end]
+        if shared {
+            grip_error = std.f32.max(grip_error,norm(sub(world[off.end].p,plus(h.p,qrot(h.q,grip)))))
+        }
+        path.push(plus(h.p,qrot(h.q,tip)))
+        for leg in r.legs {
+            let ankle = leg.end
+            drift = std.f32.max(drift,norm(sub(world[ankle].p,rest[ankle].p)))
+        }
+    }
+    summarize(j.fps,a,path,hit,step,drift,grip_error)
+}
+
+priv fn summarize(fps:u64,a:Attack,path:Vec<V>,hit:u64,step:JointStep,drift:f32,grip_error:f32) -> StrikeReport {
+    let speed:f32 = 0.0
+    let peak:u64 = 0
+    for i in 1..path.len() {
+        let v = norm(sub(path[i],path[i-1]))*fps.to_f32()
+        if v > speed { speed = v; peak = i }
+    }
+    let contact = path[hit]
+    let miss = if a.aim { norm(sub(contact,a.target)) } else { 0.0 }
+    StrikeReport { name:a.name.clone(),frames:path.len(),contact_frame:hit,contact_seconds:hit.to_f32()/fps.to_f32(),
+        tip:contact,target_error_m:miss,max_foot_drift_m:drift,max_grip_error_m:grip_error,peak_tip_speed_m_s:speed,peak_frame:peak,
+        step_degrees:step,passed:step.value <= 90.0 && drift <= 0.0001 && miss <= 0.002 && grip_error <= 0.0001 }
+}
+
+// A separate authoring path keeps non-humanoids free of assumed limb roles.
+// The marker is measured after all parent rotations and translations.
+priv fn authored(j:CombatJob,marker:Marker,curves:Vec<MotionCurve>,a:Attack,mut keys:std.bytes.Bytes) -> StrikeReport {
+    let last = combat_steps(a,j.fps)
+    let hit = std.f32.round(a.contact*last.to_f32()).to_u64()
+    let id = bone_id(j.bones,marker.bone)
+    let n = j.bones.len()
+    let indices = Vec.filled<u64>(n,curves.len())
+    for i in 0..curves.len() { indices[bone_id(j.bones,curves[i].bone)] = i }
+    let base = Transform { p:vec(0.0,0.0,0.0),q:qid() }
+    let world = Vec.filled<Transform>(n,base)
+    let step = JointStep { value:0.0,frame:0,bone:0 }
+    let prior = Vec.filled<Q>(n,qid())
+    let path:Vec<V> = []
+    for k in 0..=last {
+        // Preserve the artist's exact contact phase even when it falls
+        // between two output samples.
+        let phase = if k <= hit { a.contact*k.to_f32()/hit.to_f32() }
+            else { a.contact+(1.0-a.contact)*(k-hit).to_f32()/(last-hit).to_f32() }
+        for i in 0..n {
+            let bone = j.bones[i]
+            let parent = if bone.parent < 0 { base } else { world[bone.parent.to_u64()] }
+            let q = bone.rotation
+            let delta = base.p
+            if indices[i] < curves.len() && k > 0 && k < last {
+                let v = sample_curve(curves[indices[i]].keys,phase)
+                let e = scale3(v.degrees,a.power)
+                delta = scale3(v.offset,a.power)
+                q = qmul(q,angles(e.x,e.y,e.z))
+            }
+            q = continuous(prior[i],q,k,i,mut step)
+            prior[i] = q
+            world[i] = Transform { p:plus(parent.p,qrot(parent.q,plus(bone.offset,delta))),q:qmul(parent.q,q) }
+            unity_key(mut keys,delta,q)
+        }
+        let h = world[id]
+        path.push(plus(h.p,qrot(h.q,marker.tip)))
+    }
+    summarize(j.fps,a,path,hit,step,0.0,0.0)
+}
+
+pub fn combat(args:Vec<str>) -> u8 needs { std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    let plan = args[0] == "combat-plan"
+    if (plan && args.len() != 2) || (!plan && args.len() != 3 && args.len() != 4) {
+        return error("usage","Use combat-plan JOB_DIR or combat JOB_DIR NEW_DIR [expected_input_sha256]")?
+    }
+    let source = std.sys.Fs.read_regular_bounded("${args[1]}/combat.json",524288) catch {
+        _ => { return error("combat_io","Provide readable combat.json up to 512 KiB")? }
+    }
+    let j = std.json.decode_bytes<CombatJob>(source.view_of()) catch {
+        bad => { return error("combat_json",bad.format())? }
+    }
+    let issue = combat_issue(j)
+    if issue != "" { return error("combat",issue)? }
+    let key = std.enc.hex_32(std.crypto.sha256("motionforge:combat:1:${std.json.encode(j)}"))
+    let names:Vec<str> = []
+    for bone in j.bones { names.push(bone.name.clone()) }
+    let tracks:Vec<RigTrack> = []
+    for a in j.attacks { tracks.push(RigTrack { name:a.name.clone(),frames:combat_steps(a,j.fps)+1,looped:false }) }
+    let rig = Rig { version:2,fps:j.fps,bones:move names,tracks:move tracks }
+    if plan {
+        std.sys.Stdio.write_out("{\"status\":\"ready\",\"input_sha256\":\"$key\",\"rig\":${std.json.encode(rig)}}\n")?
+        return 0
+    }
+    if args.len() == 4 && key != args[3] { return error("stale","The combat job changed. Plan again")? }
+    let out = args[2]
+    if std.sys.Fs.exists(out)? { return error("exists","Choose a fresh output directory")? }
+    let rest = rest_pose(j.bones)
+    let keys = std.bytes.Bytes.new()
+    let attacks:Vec<StrikeReport> = []
+    let ok = true
+    for a in j.attacks {
+        let stats = if j.binding is .Some(b) {
+            strike(j,b,combat_roles(j,b),rest,a,mut keys)
+        } else {
+            let .Some(marker) = j.marker else { return error("combat","Missing marker")? }
+            let .Some(curves) = a.curves else { return error("combat","Missing keyed curves")? }
+            authored(j,marker,curves,a,mut keys)
+        }
+        if !stats.passed { ok = false }
+        attacks.push(move stats)
+    }
+    let bad = rig_issue(rig,keys.view_of())
+    if bad != "" { return error("combat_keys",bad)? }
+    let bytes = rig_bytes(rig,keys.view_of())
+    let digest = if ok { std.enc.hex_32(std.crypto.sha256(bytes.view_of())) } else { "" }
+    let report = CombatReport { status:if ok { "ok" } else { "rejected" },format:"MFR2",
+        input_sha256:key,output_sha256:digest,fps:j.fps,bones:j.bones.len(),attacks:move attacks,
+        next:if ok { "Review mesh, grip and collisions around contact and peak frames" }
+             else { "Inspect failed attacks. Check target error >2 mm, foot/grip drift >0.1 mm or joint step >90 degrees. Review the pose and sampling rate" } }
+    let json = std.json.encode(report)
+    if ok {
+        std.sys.Fs.create_dir(out)?
+        std.sys.Fs.write_atomic("$out/rig.bytes",bytes.view_of())?
+        std.sys.Fs.write_atomic("$out/report.json",json)?
+    }
+    std.sys.Stdio.write_out(json)?
+    if ok { 0 } else { 3 }
+}

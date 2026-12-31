@@ -1,0 +1,153 @@
+namespace motionforge
+
+// One clock for the hips, shoulders, hand, and contact event. The lead and
+// lag of each channel are measured in fractions of the two sides of impact.
+pub fn beat_time(k:u64,hit:u64,last:u64) -> f32 {
+    if k <= hit { return 0.48*k.to_f32()/hit.to_f32() }
+    0.48+0.52*(k-hit).to_f32()/(last-hit).to_f32()
+}
+priv fn fade(t:f32,a:f32,b:f32) -> f32 {
+    let x = std.f32.clamp((t-a)/(b-a),0.0,1.0)
+    x*x*(3.0-2.0*x)
+}
+priv fn pulse(t:f32,a:f32,b:f32,c:f32) -> f32 {
+    if t < b { fade(t,a,b) } else { 1.0-fade(t,b,c) }
+}
+priv fn plus(a:V,b:V) -> V { advance(a,b,1.0) }
+priv fn scale3(x:V,k:f32) -> V { vec(x.x*k,x.y*k,x.z*k) }
+priv fn angles(pitch:f32,roll:f32,yaw:f32) -> Q {
+    let k = 0.017453293
+    qmul(qaxis(vec(0.0,0.0,1.0),yaw*k),qmul(qaxis(vec(0.0,1.0,0.0),roll*k),qaxis(vec(1.0,0.0,0.0),pitch*k)))
+}
+pub fn chain_length(rest:Vec<Transform>,c:Chain) -> f32 {
+    norm(sub(rest[c.mid].p,rest[c.start].p))+norm(sub(rest[c.end].p,rest[c.mid].p))
+}
+
+pub struct ActionPose {
+    hip_shift:V, hip:Q, spine:Q, chest:Q, gaze:Q
+    wrist:V, hand:Q, free_wrist:V, free_hand:Q
+    shoulder:V, other:V, weight:f32, warp:f32
+}
+
+// Lower the pelvis just enough to keep all planted ankles reachable.
+// The horizontal shift stays authored. Excessive moves fail the foot check.
+priv fn plant_limit(rest:Vec<Transform>,hip:V,c:Chain,rotation:Q,shift:V) -> f32 {
+    let pivot = plus(hip,qrot(rotation,sub(rest[c.start].p,hip)))
+    let v = sub(plus(pivot,shift),rest[c.end].p)
+    let len = chain_length(rest,c)
+    let h = std.f32.sqrt(std.f32.max(0.0,len*len-v.x*v.x-v.y*v.y))
+    shift.z-std.f32.max(v.z-h,0.0)
+}
+
+pub fn direct_attack(rest:Vec<Transform>,r:Roles,a:Attack,tip:V,t:f32) -> ActionPose {
+    let left = rest[r.arm.start].p
+    let right = rest[r.free.start].p
+    let side:f32 = if left.x > right.x { 1.0 } else { -1.0 }
+    let leg = if r.legs.is_empty() { 0.0 } else { chain_length(rest,r.legs[0]) }
+    for c in r.legs { leg = std.f32.min(leg,chain_length(rest,c)) }
+    let arm = chain_length(rest,r.arm)
+    let free = chain_length(rest,r.free)
+    let sweep = a.kind == "sweep"
+    let high = a.kind == "overhead"
+    let order = a.kind == "command"
+    let thrust = a.kind == "thrust"
+    let p = a.power
+    let wind = pulse(t,0.02,if high { 0.32 } else { 0.27 },0.455)
+    let load = pulse(t,0.0,0.235,0.44)
+    let drive = pulse(t,0.245,0.49,0.85)
+    let follow = pulse(t,0.455,0.59,0.91)
+    let recover = pulse(t,0.68,0.84,1.0)
+    let lift = pulse(t,0.035,0.34,0.48)
+    let press = pulse(t,0.37,0.505,0.775)
+    let accent = if order { press } else { drive }
+    let turn = if sweep { 30.0 } else if high { 15.0 } else if thrust { 23.0 } else { 9.0 }
+    let lean = if thrust { 18.0 } else if high { 14.0 } else if sweep { 9.0 } else { 4.0 }
+    let depth = if thrust { 0.135 } else if high { 0.094 } else if sweep { 0.066 } else { 0.047 }
+    let travel = if thrust { 0.175 } else if order { 0.025 } else { 0.089 }
+    let hip = angles(0.0,0.0,side*p*(-6.0*load+0.26*turn*pulse(t,0.225,0.45,0.82)+2.5*follow))
+    let shift = scale3(vec(side*(-0.026*load+0.036*accent-0.01*recover),
+        -0.035*load+travel*accent+0.018*follow,-0.032*load-depth*accent-0.022*follow),leg*p)
+    let origin = rest[r.hips].p
+    // Keep a coiled tail or fixed base planted. The spine carries the turn.
+    if r.legs.is_empty() { hip = qid() }
+    for c in r.legs { shift.z = plant_limit(rest,origin,c,hip,shift) }
+    let pitch = p*(5.0*wind-lean*accent-4.0*follow+1.5*recover)
+    let yaw = side*p*(-turn*0.79*wind+turn*accent+turn*0.44*follow-3.0*recover)
+    let roll = side*p*(-3.0*wind+4.0*accent-1.6*follow)
+    let chest = angles(pitch,roll,yaw)
+    let spine = if r.chest == r.spine { chest } else { qblend(hip,chest,0.52) }
+    let gaze = angles(0.22*pitch-2.8*pulse(t,0.07,0.32,0.55),0.25*roll,
+        side*(6.0*pulse(t,0.01,0.20,0.755)+0.16*turn*accent))
+    let waist = plus(plus(origin,shift),qrot(hip,sub(rest[r.spine].p,origin)))
+    let ribs = plus(waist,qrot(spine,sub(rest[r.chest].p,rest[r.spine].p)))
+    let shoulder = plus(ribs,qrot(chest,sub(left,rest[r.chest].p)))
+    let other = plus(ribs,qrot(chest,sub(right,rest[r.chest].p)))
+    let base = rest[r.arm.end]
+    let neutral = qrot(chest,sub(base.p,left))
+    let weight = fade(t,0.018,0.31)*(1.0-fade(t,0.635,0.975))
+    let warp = pulse(t,0.315,0.48,0.69)
+    let draw = fade(t,if high { 0.335 } else if thrust { 0.315 } else { 0.30 },if sweep { 0.56 } else if thrust { 0.523 } else { 0.485 })
+    let stop = fade(t,0.48,0.585)
+    let retract = fade(t,0.565,0.82)
+    // The wrist describes an arc about the shoulder, not a straight chord
+    // through the body. Tip pitch and yaw trail the centre of mass.
+    let x:f32 = 0.32
+    let y:f32 = 0.28
+    let z:f32 = -0.47
+    let pitch_tip:f32 = 0.0
+    let yaw_tip:f32 = 0.0
+    if sweep {
+        let arc = 1.26*p*(1.0-draw)-0.835*draw+0.64*retract
+        let radius = 0.77+0.18*drive-0.22*retract
+        x = std.f32.sin(arc)*radius+0.14*retract
+        y = std.f32.cos(arc)*radius
+        z = 0.07*p-0.245*draw-0.08*stop-0.08*retract
+        yaw_tip = -side*(64.0*p-123.0*fade(t,0.337,0.585)*p+34.0*retract*p)
+        pitch_tip = 24.0-20.0*draw-9.0*stop+32.0*retract
+    } else if high {
+        let arc = 1.10*p-1.47*p*draw-0.59*stop
+        x = 0.36-0.42*draw+0.21*retract
+        y = (0.72+0.215*draw-0.24*retract)*std.f32.cos(arc)
+        z = (0.72+0.215*draw-0.24*retract)*std.f32.sin(arc)
+        pitch_tip = 82.0-128.0*fade(t,0.34,0.555)+39.0*retract
+        yaw_tip = -side*(14.0-20.0*draw)
+    } else if thrust {
+        x = 0.38-0.45*draw+0.38*retract
+        y = 0.32+0.67*draw-0.57*retract
+        z = -0.32+0.18*draw-0.24*retract
+        pitch_tip = 16.0-18.0*draw+20.0*retract
+        yaw_tip = side*(8.0-5.0*draw)
+    }
+    // With a vertical sword in a lowered fist, lifting the forearm also
+    // lifts the point. Keep the fist below the impact line for that grip.
+    let upright = std.f32.max(0.0,unit(qrot(base.q,tip)).z)
+    z -= upright*(0.39*drive+0.14*follow)
+    let wrist = plus(shoulder,lerp(neutral,scale3(vec(x*side,y,z),arm),weight))
+    let rest_tip = qrot(base.q,tip)
+    let line = if norm(tip) > 0.0001 { rest_tip } else { sub(base.p,rest[r.arm.mid].p) }
+    let facing = qfrom(line,vec(0.0,1.0,0.0))
+    let orient = qmul(angles(pitch_tip,0.0,yaw_tip),facing)
+    let hand = qmul(qblend(chest,orient,weight),base.q)
+    let counter = pulse(t,0.295,0.525,0.83)
+    let off = rest[r.free.end]
+    let guard = qrot(chest,sub(off.p,right))
+    let support = vec(-side*(0.38+0.18*counter),0.60-0.69*counter,-0.12-0.38*counter)
+    if order {
+        wrist = plus(plus(base.p,shift),scale3(vec(side*0.055*wind,0.24*press,0.53*lift+0.095*press),arm))
+        hand = qmul(angles(-6.0*lift,side*3.0*lift,0.0),base.q)
+        support = vec(-side*(0.34-0.28*counter),0.30+0.655*counter,-0.12+0.09*counter)
+    }
+    let free_wrist = plus(other,lerp(guard,scale3(support,free),weight))
+    let free_hand = qmul(qblend(chest,angles(if order { 58.0*counter } else { -14.0*counter },0.0,side*9.0*wind),weight),off.q)
+    ActionPose { hip_shift:shift,hip,spine,chest,gaze,wrist,hand,free_wrist,free_hand,shoulder,other,weight,warp }
+}
+
+// Art-directed follow-through on unbound joints. Remap the remaining time
+// after the delay so even the last segment returns to rest without a cut.
+pub fn accent_turn(item:Accent,t:f32,power:f32) -> Q {
+    let u = (t-item.delay)/(1.0-item.delay)
+    let beat = 0.45*pulse(u,0.01,0.24,0.43)-pulse(u,0.26,0.48,0.67)
+        +0.54*pulse(u,0.49,0.645,0.84)-0.18*pulse(u,0.69,0.82,1.0)
+    let v = scale3(item.rotation,beat*power)
+    angles(v.x,v.y,v.z)
+}

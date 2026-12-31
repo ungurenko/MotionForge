@@ -124,8 +124,32 @@ def test_rates(root, kind):
     print(kind, "settled, 25 vs 100 fps peak tip difference (mm)", round(deviation * 1000, 3))
 
 
+def test_reach(root):
+    path = root / "limbs.f32"
+
+    def record(target=0.4, hint=1, upper=0.3):
+        return struct.pack("<11f", 0, 0, 0, 0, 0, target, 0, hint, 0, upper, 0.4)
+
+    path.write_bytes(record() + record(hint=-1) + record(2) + record(0.01))
+    result = call("reach", path)
+    assert result == call("reach", path)
+    poses = result["poses"]
+    assert [p["clamped"] for p in poses] == [False, False, True, True]
+    assert poses[0]["bend"]["y"] > 0 > poses[1]["bend"]["y"]
+    for pose, z in zip(poses, [0.4, 0.4, 0.7, 0.1]):
+        bend, end = [[pose[k][c] for c in "xyz"] for k in ("bend", "end")]
+        assert abs(end[2] - z) < 1e-6
+        assert abs(math.dist(bend, [0, 0, 0]) - 0.3) < 1e-6
+        assert abs(math.dist(bend, end) - 0.4) < 1e-6
+    for bad in [b"", record()[:-1], record(0), record(hint=0), record(upper=-1), record(math.nan)]:
+        path.write_bytes(bad)
+        assert call("reach", path, expected=2)["code"].startswith("reach_")
+    print("two-link reach, bend direction, reach limits and invalid poses OK")
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
+    test_reach(root)
     schema = call("schema")
     assert schema["version"] == "0.2.0" and schema == call()
     source = root / "rig"

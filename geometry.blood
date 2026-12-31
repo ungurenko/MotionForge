@@ -1,7 +1,8 @@
 namespace motionforge
 
 // Right-handed, Z up. The top row is prescribed by the driver.
-@derive(Copy)
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
 pub struct V { x: f32, y: f32, z: f32 }
 pub fn vec(x:f32,y:f32,z:f32) -> V { V { x,y,z } }
 pub fn sub(a:V,b:V) -> V { vec(a.x-b.x,a.y-b.y,a.z-b.z) }

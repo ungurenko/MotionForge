@@ -1,0 +1,132 @@
+namespace motionforge
+
+@derive(Copy)
+priv struct GripRange { center:V, inner:f32, outer:f32 }
+
+priv fn grip_contains(r:GripRange,p:V) -> bool {
+    let n = norm(sub(p,r.center))
+    n >= r.inner && n <= r.outer
+}
+
+priv fn grip_project(r:GripRange,p:V) -> V {
+    let v = sub(p,r.center)
+    let n = norm(v)
+    let radius = std.f32.clamp(n,r.inner,r.outer)
+    if n == radius { return p }
+    if n < 0.0000001 { return advance(r.center,vec(0.0,1.0,0.0),radius) }
+    advance(r.center,v,radius/n)
+}
+
+// Return the primary wrist. Subtracting the rotated grip offset from the
+// second shoulder puts both arms' reachable shells in the same coordinates.
+pub fn shared_grip(primary:V,secondary:V,delta:V,desired:V,a:f32,b:f32,c:f32,d:f32) -> V {
+    let left = GripRange { center:primary,inner:std.f32.abs(a-b),outer:a+b }
+    let right = GripRange { center:sub(secondary,delta),inner:std.f32.abs(c-d),outer:c+d }
+    let first = grip_project(left,desired)
+    if grip_contains(right,first) { return first }
+    let second = grip_project(right,desired)
+    if grip_contains(left,second) { return second }
+
+    let ray = sub(right.center,primary)
+    let span = norm(ray)
+    if span < 0.0000001 {
+        // Concentric shells either overlap radially or leave a uniform gap.
+        let lo = std.f32.max(left.inner,right.inner)
+        let hi = std.f32.min(left.outer,right.outer)
+        if lo > hi {
+            lo = 0.5*(lo+hi)
+            hi = lo
+        }
+        return grip_project(GripRange { center:primary,inner:lo,outer:hi },desired)
+    }
+    let axis = unit(ray)
+    // Disjoint shells: split the missing distance equally between wrists.
+    if span >= left.outer+right.outer {
+        return advance(primary,axis,0.5*(left.outer+span-right.outer))
+    }
+    if left.inner >= span+right.outer {
+        return advance(primary,axis,0.5*(left.inner+span+right.outer))
+    }
+    if right.inner >= span+left.outer {
+        return advance(primary,axis,0.5*(span-right.inner-left.outer))
+    }
+
+    // Neither single projection worked, so both radii must be constrained.
+    // On each sphere intersection circle the nearest point shares the
+    // requested azimuth. Use a fixed forward direction for exact axial ties.
+    let normal = cross(axis,sub(desired,primary))
+    if norm(normal) < 0.0000001 { normal = cross(axis,vec(0.0,1.0,0.0)) }
+    let side = if norm(normal) < 0.0000001 { perpendicular(axis) } else { unit(cross(normal,axis)) }
+    let best = first
+    let cost = std.f32.INFINITY
+    for r in [left.inner,left.outer] {
+        for s in [right.inner,right.outer] {
+            let sum = r+s
+            let diff = std.f32.abs(r-s)
+            if span < diff || span > sum { continue }
+            let along = (span*span+(r-s)*sum)/(2.0*span)
+            // Factored area avoids subtracting two nearly equal squared
+            // radii when two shells touch or the circle is very small.
+            let height = std.f32.sqrt((sum-span)*(sum+span)*(span-diff)*(span+diff))/(2.0*span)
+            let point = advance(advance(primary,axis,along),side,height)
+            let miss = sub(point,desired)
+            let squared = dot(miss,miss)
+            if squared < cost {
+                cost = squared
+                best = point
+            }
+        }
+    }
+    best
+}
+
+test "shared grip preserves feasible targets and projects both wrists together" {
+    let p = vec(-0.2,0.0,1.2)
+    let q = vec(0.2,0.1,1.2)
+    let delta = vec(0.0,0.1,0.0)
+    let goal = vec(-0.03,0.3,1.2)
+    let exact = shared_grip(p,q,delta,goal,0.3,0.2,0.3,0.2)
+    assert norm(sub(exact,goal)) == 0.0
+    let out = shared_grip(p,q,delta,vec(0.0,1.0,1.2),0.3,0.2,0.3,0.2)
+    assert std.f32.abs(out.x) < 0.000001 && out.y > 0.45
+    assert std.f32.abs(norm(sub(out,p))-0.5) < 0.000001
+    assert std.f32.abs(norm(sub(advance(out,delta,1.0),q))-0.5) < 0.000001
+}
+
+test "shared grip follows near tangency and splits unreachable gaps" {
+    let zero = vec(0.0,0.0,0.0)
+    let goal = vec(0.5,1.0,0.0)
+    let edge = shared_grip(zero,vec(0.999999,0.0,0.0),zero,goal,0.3,0.2,0.3,0.2)
+    assert edge.y > 0.0006 && edge.y < 0.0008
+    let touch = shared_grip(zero,vec(1.0,0.0,0.0),zero,goal,0.3,0.2,0.3,0.2)
+    assert touch.x == 0.5 && touch.y == 0.0
+    let far = shared_grip(zero,vec(1.4,0.0,0.0),zero,goal,0.3,0.2,0.4,0.3)
+    assert std.f32.abs(far.x-0.6) < 0.000001 && far.y == 0.0
+    let nested = shared_grip(zero,vec(0.1,0.0,0.0),zero,goal,0.8,0.1,0.2,0.1)
+    assert std.f32.abs(nested.x-0.55) < 0.000001
+}
+
+test "shared grip handles inner radii, coincident shoulders and axial ties" {
+    let zero = vec(0.0,0.0,0.0)
+    let q = vec(0.4,0.0,0.0)
+    let inner = shared_grip(zero,q,zero,vec(0.2,0.0,0.0),0.5,0.2,0.5,0.2)
+    assert inner.y > 0.22 && std.f32.abs(norm(inner)-0.3) < 0.000001
+    assert std.f32.abs(norm(sub(inner,q))-0.3) < 0.000001
+    let same = shared_grip(zero,q,q,zero,0.6,0.1,0.15,0.15)
+    assert std.f32.abs(norm(same)-0.4) < 0.000001
+}
+
+test "shared grip crosses from one arm limit to both without jumps" {
+    let a = vec(-0.2,0.0,1.3)
+    let b = vec(0.2,0.12,1.3)
+    let delta = vec(0.0,0.12,0.0)
+    let previous = a
+    for i in 0..201 {
+        let desired = vec(i.to_f32()*0.005-0.5,0.68,1.3)
+        let wrist = shared_grip(a,b,delta,desired,0.3,0.3,0.3,0.3)
+        assert norm(sub(wrist,a)) <= 0.600001
+        assert norm(sub(advance(wrist,delta,1.0),b)) <= 0.600001
+        if i > 0 { assert norm(sub(wrist,previous)) <= 0.005001 }
+        previous = wrist
+    }
+}

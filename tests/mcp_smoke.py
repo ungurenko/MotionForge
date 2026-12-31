@@ -13,6 +13,7 @@ from mcp.client.stdio import stdio_client
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
 from scene import create
+from combat import create as combat_job
 
 
 async def run():
@@ -24,7 +25,7 @@ async def run():
         p = StdioServerParameters(command=sys.executable, args=args)
         async with stdio_client(p) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            assert len((await session.list_tools()).tools) == 6
+            assert len((await session.list_tools()).tools) == 8
 
             async def call(tool, **kw):
                 result = await session.call_tool("motion_" + tool, kw)
@@ -32,6 +33,16 @@ async def run():
                 return result.structuredContent
 
             assert (await call("schema"))["engine"] == "MotionForge"
+            combat_job(root / "fighter")
+            job = await call("combat_plan", job="fighter")
+            assert job["status"] == "ready" and len(job["rig"]["tracks"]) == 4
+            assert (await call("combat_plan", job="../outside"))["code"] == "workspace"
+            combat = dict(job="fighter", run="moves")
+            assert (await call("combat", **combat, input_sha256="b" * 64))["code"] == "stale"
+            assert not (root / "moves").exists()
+            take = await call("combat", **combat, input_sha256=job["input_sha256"])
+            assert take["status"] == "ok" and (root / "moves/rig.bytes").is_file()
+            assert len(take["attacks"]) == 4 and all(s["passed"] for s in take["attacks"])
             source = root / "joints"
             source.mkdir()
             spec = (await call("schema"))["operations"]["pack-rig"]["rig.json"]
@@ -66,7 +77,7 @@ async def run():
                 output.write(b"BAD!")
             assert (await call("inspect", **kw))["code"] == "digest"
             print(
-                "MCP OK: discovery, confinement, plan, variant, stale plan, solve, no overwrite, trace, integrity"
+                "MCP OK: discovery, combat plan and bake, confinement, variant, stale plan, solve, no overwrite, trace, integrity"
             )
 
 

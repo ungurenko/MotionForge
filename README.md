@@ -1,11 +1,12 @@
 # MotionForge
 
-An offline secondary motion solver for AI agents, written in Blood. Give it moving attachment points, a set of candidate responses and a motion goal. It tests each candidate, rejects limit violations and returns a point cache plus the exact frames to review.
+MotionForge is an offline animation engine written in Blood. [Create combat clips](#combat-animation) from a character skeleton or solve secondary motion from moving attachment points. Both workflows produce reproducible takes and identify frames to review.
 
 **0.2.0** · [MIT](LICENSE) · CPU · [Agent workflow](AGENTS.md) · [Wire format](#job-format)
 
 | Profile | Model |
 | --- | --- |
+| `combat` | One-shot skeletal attacks with timed contacts, planted feet and weapon grips, or authored motion for arbitrary skeletons |
 | `banner` | Woven grid with wind pressure, shear, bend resistance and a pinned hoist |
 | `hair` | Independent guide chains with cross-flow drag, inertia and shape retention |
 | `coat` | Mass-weighted cloth panels with moving anchors and friction against moving spheres |
@@ -36,6 +37,9 @@ A single invocation writes one JSON value to stdout. The binary embeds its own s
 | `schema` | Return the job schema, binary layout, operations and example. |
 | `plan JOB_DIR` | Read and validate all three input files. Return the input fingerprint, point count, output size and substep count without writes. |
 | `solve JOB_DIR NEW_DIR [expected_input_sha256]` | Optionally require the planned fingerprint. Evaluate all responses and write only an accepted result into a fresh directory. |
+| `combat-plan JOB_DIR` | Validate combat.json and return the input fingerprint, bone order and track lengths without writing files. |
+| `combat JOB_DIR NEW_DIR [expected_input_sha256]` | Bake a compatible set of attacks into rig.bytes and report.json. |
+| `reach LIMBS.f32` | Solve elbow or knee positions for a batch of two-link limbs. Returns JSON without writing files. |
 | `pack-rig RIG_DIR NEW_DIR` | Validate prepared joint keys and emit a [Unity clip](#unity-playback) plus its digest. |
 
 Exit 0 means success. Exit 2 includes an error code and a repair hint. Exit 3 returns the measurements for rejected candidates and creates no directory. A complete run has a `report.json` written last. For solves, check its `status`, input fingerprint and output digest before binding. Version 0.2 uses a new plan fingerprint. Re-plan old jobs in a fresh run directory and retain the original takes.
@@ -58,6 +62,74 @@ The last line starts a stdio server. Configure your client with absolute paths f
 - `motion_solve(job, run, input_sha256)` requires a matching plan.
 - `motion_inspect(job, run, point, frame, radius)` checks both fingerprints and returns up to 17 samples of one point and its target.
 - `motion_pack_rig(job, run)` packages fitted joint keys in a fresh directory.
+- `motion_combat_plan(job)` validates a skeleton and its attacks.
+- `motion_combat(job, run, input_sha256)` bakes a matching plan into a fresh take.
+
+## Combat animation
+
+Start with a [fighter](examples/combat.py) or a [four-bone creature](examples/bite.py). Both examples generate editable `combat.json` files. Use fresh folders for each take.
+
+```sh
+python3 examples/combat.py outputs/fighter
+bin/motionforge combat-plan outputs/fighter
+bin/motionforge combat outputs/fighter outputs/fighter-01
+python3 examples/bite.py outputs/creature
+bin/motionforge combat outputs/creature outputs/bite-01
+```
+
+### Import a character
+
+For an existing RFG2 character, [the optional importer](examples/rfg2.py) reads the bind skeleton, converts its axes and verifies the job with the local engine. The first command lists the bones in authoring space. The second creates a new job. No game files are modified.
+
+```sh
+python3 examples/rfg2.py character.bytes
+python3 examples/rfg2.py character.bytes outputs/hero
+bin/motionforge combat outputs/hero outputs/hero-01
+```
+
+By default the importer uses the parent chains of `hand-1`, `hand1`, `foot1` and `foot-1`. It assumes the first hand strikes with a bare fist. Inspect the mapping and measure the weapon before using the result. Add `--tip X Y Z` and `--guard shield` when importing a shield user. To reuse an existing setup, add `--template path/to/combat.json`. This replaces the template's skeleton with the new one and keeps the attack settings. For other anatomies, match the marker and curve names to the listed bones and use a keyed template. Review the stance, contact positions and any extra limbs on every new character.
+
+### Map a fighter once
+
+1. Export a neutral fighting stance, with +Y forward and Z up, in metres. Provide one root and list parents before children. Each bone has a unique name, a parent index (−1 for the root), a parent-local offset and an absolute parent-local unit quaternion `{x,y,z,w}`. Preserve the original axes and bone order when importing the result.
+2. Set `binding` to the names of the hips, spine, chest and head. Use an empty string for a missing chest. Map `arm`, `off_arm`, `lead_leg` and `rear_leg` from the proximal joint to the distal joint. Each limb needs three consecutive bones, such as shoulder, elbow and wrist. Passive spacers between the torso and shoulders are fine. Swap the arm roles for a left-handed attack. To anchor the hips of a legless fighter, set both leg arrays to `[]`. For more than two legs, add up to six three-joint arrays under `binding.extra_legs`. The importer recognizes `footH1` and `footH-1` as additional hind feet.
+3. Measure `tip` in the active wrist's local frame. Use a zero vector for a fist. Choose `guard` from `free`, `shield`, `paired` or `two_hand`. The last mode locks the relative wrist transform from the supplied stance. Place both hands on the weapon before exporting. The paired mode keeps the other blade in guard and tracks one striking tip per clip.
+4. Optionally add `binding.accents` for a tail, plume or other accessory. Each entry specifies a bone, a delay in normalized motion time (0–0.18) and an XYZ rotation vector in local degrees (length up to 45). These joints must sit outside the paths to mapped bones.
+
+### Direct each attack
+
+Use `sweep` for a horizontal cut, `overhead` for a downward blow, `thrust` for a forward drive or `command` for a signal. All four coordinate weight transfer, torso turn, gaze, weapon travel and recovery. Each starts and ends in the supplied stance. The feet stay planted. There is no automatic step towards a distant target.
+
+- Set `duration` in seconds (0.4–5), `contact` as a fraction of duration (0.30–0.70) and `power` as a motion scale (0.4–1.35). The engine snaps contact to the closest output frame and retimes both sides of the action to preserve that pose.
+- Set `aim` to false for a free swing and supply a zero `target`. With `aim` true, supply the desired world-space impact point in the same space as the skeleton. The engine adjusts the active arm around impact and measures the tip after reconstructing the exported pose.
+- For a different anatomy, use a `marker` with a bone and local tip in place of `binding`. Use `kind: "keyed"` and supply per-bone `curves` as in the bite example. Supply increasing phases strictly between 0 and 1. Offsets add to the parent-local rest offset. Rotations apply X, then Y, then Z in rest space. Power scales both. Monotone cubic interpolation adds neutral endpoints with zero tangents. In this mode you author the support and grip. Aiming checks the marker without moving it.
+
+### Review a take
+
+The [Unity reader](#unity-playback) loads `rig.bytes` directly. The engine preserves bone order, converts XYZ to Unity (−X, Z, Y) and writes one non-looping MFR2 track per attack. Read `report.json` alongside the clip. Match tracks by name. Trigger effects when playback crosses `contact_seconds`, or use `contact_frame / (frames - 1)` for normalized playback. Do not rely on an exact frame match during slow or fast playback.
+
+Inspect the tip at contact, the interval ending at `peak_frame` for peak speed and the bone and frame in `step_degrees` for the fastest joint change. Indices start at zero. The whole batch is rejected if a joint changes more than 90° in one sample, a planted ankle or shared grip drifts by more than 0.1 mm, or an aimed contact misses by more than 2 mm. Disabled checks report zero. A rejected batch returns measurements on stdout and leaves the destination available for a retry.
+
+These are checks at exported sample times. Review the skinned mesh at normal speed and between samples for anatomical limits, collisions, silhouettes and continuity with adjacent actions. For secondary motion, use those same poses to drive the hair and cloth jobs. Keep the original animation as a fallback.
+
+## Two-link reach (CLI)
+
+Use `bin/motionforge reach LIMBS.f32` to pose an arm or leg before generating
+secondary motion. Each record contains 11 little-endian float32 values in
+metres, in one coordinate system. Supply the start point XYZ, target XYZ,
+bend hint point XYZ, upper length and lower length. Use a shoulder, wrist
+goal and elbow hint for a weapon arm, or a hip, fixed ankle and knee hint
+for a planted leg. The hint is a point on the desired side of the limb.
+Keep it on a consistent side across poses. Records are independent.
+
+Supply 1–16,384 records, points within 100 m of the origin and lengths
+from 0.001 to 10 m. The target must be at least 0.1 mm from the start.
+Keep the hint at least 0.1 mm off the start-to-target line. An invalid
+record rejects the batch. Each entry in `poses` contains `bend` and `end`
+points with `x`, `y`, `z` fields and a `clamped` flag. When the flag is true,
+the endpoint is the closest reachable point along the ray. Review the
+root motion or grip before binding. The host chooses the twist, joint
+limits and end orientation and converts these positions to local keys.
 
 ## Unity playback
 
@@ -70,11 +142,13 @@ Run `bin/motionforge pack-rig prepared packed`. Check the SHA-256 of `packed/rig
 
 ```cs
 var rig = MotionForge.MotionForgeRig.Read(asset.bytes);
+var map = rig.MapBones(runtimeBoneNames);
 var track = rig.Tracks[0];
 var pose = track.Sample(phase, boneIndex);
+int joint = map[boneIndex];
 ```
 
-Resolve bone names once. Add `pose.Offset` to the local bind position and use `pose.Rotation` as the local orientation. The reader returns System.Numerics values. Use `Key(frame, boneIndex)` when the game already interpolates its own clips. Otherwise sample by normalized phase. Looped tracks wrap and one-shots clamp. Seeking and replay require no simulation history. Cache the result at load time and keep the original clips as a fallback.
+Resolve bone names once. The map indexes the runtime skeleton by clip bone. Add `pose.Offset` to the local bind position of `joint` and use `pose.Rotation` as its local orientation. Leave runtime-only joints on their original animation. Name mapping requires a compatible hierarchy and bind pose. The reader returns System.Numerics values. Use `Key(frame, boneIndex)` when the game already interpolates its own clips. Otherwise sample by normalized phase. Looped tracks wrap and one-shots clamp. Seeking and replay require no simulation history. Cache the result at load time and keep the original clips as a fallback.
 
 ## Job format
 
@@ -104,8 +178,10 @@ This version is an offline approximation for animation. It uses discrete sphere 
 blood check
 blood lint
 blood test --release
+blood build --release -o bin/motionforge
 python3 tests/acceptance.py
+python3 tests/combat.py
 .venv/bin/python tests/mcp_smoke.py
 ```
 
-Build the release binary first. Only the final test requires the optional adapter. Tests cover pinning, inverse mass, contact response, independent guides, malformed input, retries, rejection, reproducibility, settling, sampling at different frame rates and a real MCP client session.
+Only the final test requires the optional adapter. Tests cover pinning, inverse mass, contact response, independent guides, malformed input, retries, rejection, reproducibility, settling, sampling at different frame rates and a real MCP client session. The combat suite decodes the final clip independently and checks feet, grips, rotations, attack directions, event timing and target error.

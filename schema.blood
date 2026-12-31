@@ -8,9 +8,25 @@ pub fn schema() -> str {
   "version":"0.2.0",
   "operations":{
     "schema":{"argv":["schema"],"writes":false},
+    "combat-plan":{"argv":["combat-plan","JOB_DIR"],"writes":false,"reads":"combat.json","returns":"rig, input_sha256"},
+    "combat":{"argv":["combat","JOB_DIR","NEW_DIR","[expected_input_sha256]"],"writes":"rig.bytes, report.json on acceptance only"},
+    "reach":{"argv":["reach","LIMBS.f32"],"writes":false,"record":"11 little-endian float32 in metres: start XYZ, target XYZ, hint XYZ, upper length, lower length","poses":"bend XYZ, end XYZ, clamped per record"},
     "pack-rig":{"argv":["pack-rig","RIG_DIR","NEW_DIR"],"writes":"rig.bytes, report.json","rig.json":{"version":2,"fps":25,"bones":["tip"],"tracks":[{"name":"idle","frames":2,"looped":true}]},"poses.f32":"track, frame, bone order, 7 floats per sample: local bind delta XYZ (m), absolute local rotation XYZW in Unity axes"},
     "plan":{"argv":["plan","JOB_DIR"],"writes":false},
     "solve":{"argv":["solve","JOB_DIR","NEW_DIR","[expected_input_sha256]"],"writes":"accepted only, fresh directory"}
+  },
+  "combat.json":{
+    "version":1,"fps":"24..120","space":"right handed, Z up, +Y forward, metres. V = {x,y,z}. Q = unit {x,y,z,w}.",
+    "bones":"1..256 {name,parent,offset:V,rotation:Q} in parent-local rest pose. Single root parent -1, parents first.",
+    "binding":"For presets: {hips,spine,chest,head,arm,off_arm,lead_leg,rear_leg,tip:V}. Bone names, chest empty string if absent. Limbs are arrays of 3 consecutive joint names. Tip is a point in the active wrist frame.",
+    "support":"Set both leg arrays to [] for an anchored base. Otherwise provide both legs and optionally binding.extra_legs with up to 6 additional three-joint leg arrays.",
+    "guard":"Optional binding.guard: free (default), shield, paired, two_hand (uses neutral wrist separation and relative rotation).",
+    "accents":"Optional binding.accents: up to 16 {bone,delay:0..0.18,rotation:V} on accessory branches. Normalized delay, local degrees up to 45 in vector length.",
+    "marker":"For keyed attacks use {bone,tip:V} instead of binding. Marker tip is local to that bone.",
+    "attacks":"1..24 {name,kind,duration:0.4..5 seconds,contact:0.30..0.70,power:0.4..1.35,aim:bool,target:V}. Kinds: sweep, overhead, thrust, command or keyed.",
+    "curves":"Keyed attacks require curves: [{bone,keys:[{phase,offset:V,degrees:V}]}]. 1..64 increasing interior keys per curve. Automatic neutral endpoints. XYZ degrees in rest-local axes (length <=360), parent-local translation (<=10 m). Power scales both.",
+    "aim":"If true, require world marker within 2 mm at nearest contact key. Presets adjust the arm. Keyed motion is measured as authored.",
+    "output":"MFR2 Unity axes (-x,z,y), original bone order. Inspect attacks[] in report.json. Use contact_seconds for events. Frames and bone indices zero-based. Foot and shared grip limits 0.1 mm at keys. Local joint changes over 90 degrees per frame reject the batch. Disabled checks report zero."
   },
   "job.json":{
     "type":"object","additionalProperties":false,
@@ -46,7 +62,7 @@ pub fn schema() -> str {
     "points.f32":"(frames-warmup) * N XYZ positions",
     "report.json":"Same JSON as stdout. selected indexes trials. Frame and point indices start at zero after warmup. A rejected selection is diagnostic only."
   },
-  "exit":{"0":"schema, ready or ok","2":"error, read code and hint","3":"rejected, inspect trials, no output"},
+  "exit":{"0":"schema, ready or ok","2":"error, read code and hint","3":"rejected, inspect trials or attacks, no output"},
   "example":{"version":1,"kind":"hair","rows":4,"cols":1,"spheres":0,"frames":60,"warmup":10,"fps":25,"responses":[0.8,1,1.3],"goal":{"tip_rms_m":0.015,"max_strain":0.04,"max_penetration_m":0.00005,"max_travel_m":0.08}}
 }"#
 }

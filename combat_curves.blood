@@ -1,0 +1,88 @@
+namespace motionforge
+
+// User-authored motion for arbitrary hierarchies. Input deltas are in
+// parent-local metres and degrees about the bone's own rest axes.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MotionKey { phase:f32, offset:V, degrees:V }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MotionCurve { bone:str, keys:Vec<MotionKey> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Marker { bone:str, tip:V }
+
+pub fn curve_issue(bones:Vec<CombatBone>,curves:Vec<MotionCurve>) -> str {
+    if curves.is_empty() || curves.len() > bones.len() { return "Use 1..bone count curves" }
+    for i in 0..curves.len() {
+        let c = curves[i]
+        if bone_id(bones,c.bone) == bones.len() || c.keys.is_empty() || c.keys.len() > 64 {
+            return "Curve $i needs a mapped bone and 1..64 keys"
+        }
+        for k in 0..i { if curves[k].bone == c.bone { return "Duplicate curve $i" } }
+        let previous:f32 = 0.0
+        for key in c.keys {
+            if !(key.phase > previous && key.phase < 1.0 && norm(key.offset) <= 10.0 && norm(key.degrees) <= 360.0) {
+                return "Curve $i needs strictly increasing phases inside (0,1), offsets <=10 m and rotations <=360 degrees"
+            }
+            previous = key.phase
+        }
+    }
+    ""
+}
+
+priv fn neutral_key(t:f32) -> MotionKey {
+    let v = vec(0.0,0.0,0.0)
+    MotionKey { phase:t,offset:v,degrees:v }
+}
+
+// Weighted harmonic slopes (monotone cubic Hermite). No component can
+// overshoot adjacent keys. End tangents are zero for a clean idle join.
+priv fn tangent(x:f32,y:f32,z:f32,h:f32,k:f32) -> f32 {
+    if h <= 0.0 || k <= 0.0 { return 0.0 }
+    let a = (y-x)/h
+    let b = (z-y)/k
+    if a*b <= 0.0 { return 0.0 }
+    3.0*(h+k)/((2.0*k+h)/a+(2.0*h+k)/b)
+}
+
+priv fn slope(x:V,y:V,z:V,h:f32,k:f32) -> V {
+    vec(tangent(x.x,y.x,z.x,h,k),tangent(x.y,y.y,z.y,h,k),tangent(x.z,y.z,z.z,h,k))
+}
+
+priv fn hermite(a:V,b:V,c:V,d:V,h:f32,k:f32,l:f32,t:f32) -> V {
+    let p = lerp(b,c,t*t*(3.0-2.0*t))
+    let lead = advance(p,slope(a,b,c,h,k),k*t*(1.0-t)*(1.0-t))
+    advance(lead,slope(b,c,d,k,l),-k*t*t*(1.0-t))
+}
+
+pub fn sample_curve(keys:Vec<MotionKey>,phase:f32) -> MotionKey {
+    if phase <= 0.0 || phase >= 1.0 { return neutral_key(phase) }
+    let i:u64 = 0
+    while i < keys.len() && keys[i].phase < phase { i += 1 }
+    let a = if i > 1 { keys[i-2] } else { neutral_key(0.0) }
+    let b = if i > 0 { keys[i-1] } else { neutral_key(0.0) }
+    let c = if i < keys.len() { keys[i] } else { neutral_key(1.0) }
+    let d = if i+1 < keys.len() { keys[i+1] } else { neutral_key(1.0) }
+    let h = b.phase-a.phase
+    let k = c.phase-b.phase
+    let l = d.phase-c.phase
+    let t = (phase-b.phase)/k
+    MotionKey { phase,offset:hermite(a.offset,b.offset,c.offset,d.offset,h,k,l,t),
+        degrees:hermite(a.degrees,b.degrees,c.degrees,d.degrees,h,k,l,t) }
+}
+
+test "authored curve preserves extremum and neutral endpoints" {
+    let mid = MotionKey { phase:0.4,offset:vec(0.0,0.2,0.0),degrees:vec(0.0,0.0,65.0) }
+    let keys:Vec<MotionKey> = [mid,MotionKey { phase:0.63,offset:mid.offset,degrees:mid.degrees }]
+    assert sample_curve(keys,0.0).degrees.z == 0.0
+    assert sample_curve(keys,1.0).offset.y == 0.0
+    assert sample_curve(keys,0.4).degrees.z == 65.0
+    assert sample_curve(keys,0.52).offset.y == 0.2
+    for i in 0..101 {
+        let key = sample_curve(keys,i.to_f32()/100.0)
+        assert key.degrees.z >= 0.0 && key.degrees.z <= 65.0
+    }
+}

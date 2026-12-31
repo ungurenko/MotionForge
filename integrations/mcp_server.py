@@ -30,6 +30,7 @@ def location(name):
         (path / leaf).is_symlink()
         for leaf in [
             "job.json",
+            "combat.json",
             "drive.f32",
             "material.f32",
             "report.json",
@@ -56,6 +57,26 @@ def invoke(*args):
 def motion_schema() -> dict[str, Any]:
     """Discover the engine contract, goal fields, binary layout and an example."""
     return invoke("schema")
+
+
+@server.tool()
+def motion_combat_plan(job: str) -> dict[str, Any]:
+    """Validate combat.json and list bone order and track lengths before baking."""
+    try:
+        return invoke("combat-plan", location(job))
+    except (OSError, ValueError) as exc:
+        return fail("workspace", str(exc))
+
+
+@server.tool()
+def motion_combat(job: str, run: str, input_sha256: str) -> dict[str, Any]:
+    """Bake a combat plan into a new Unity MFR2 take. Check each contact before use."""
+    if not re.fullmatch("[a-f0-9]{64}", input_sha256):
+        return fail("plan", "Use the input_sha256 returned by motion_combat_plan.")
+    try:
+        return invoke("combat", location(job), location(run), input_sha256)
+    except (OSError, ValueError) as exc:
+        return fail("workspace", str(exc))
 
 
 @server.tool()

@@ -1,0 +1,66 @@
+namespace motionforge
+
+// The wrist lies on a sphere about the target with radius |tip|. Along a
+// meridian around the shoulder-target axis its distance from the shoulder
+// increases monotonically. Clamp that distance, keep the azimuth, and swing
+// the weapon by the smallest angle. This also preserves the hand's roll.
+pub fn aim_weapon(shoulder:V,target:V,hand:Q,tip:V,upper:f32,lower:f32) -> Q {
+    let ray = sub(target,shoulder)
+    let d = norm(ray)
+    let length = norm(tip)
+    if d < 0.0000001 || length < 0.0000001 { return hand }
+    let weapon = qrot(hand,tip)
+    let wrist = norm(sub(ray,weapon))
+    let inner = std.f32.abs(upper-lower)
+    let outer = std.f32.max(inner,0.99*(upper+lower))
+    let radius = std.f32.clamp(wrist,inner,outer)
+    if wrist == radius { return hand }
+
+    let axis = unit(ray)
+    let nearest = std.f32.abs(d-length)
+    let farthest = d+length
+    // If even the closest orientation misses, point along the axis.
+    if radius <= nearest { return qmul(qfrom(weapon,axis),hand) }
+    if radius >= farthest { return qmul(qfrom(weapon,sub(shoulder,target)),hand) }
+
+    let normal = cross(axis,unit(weapon))
+    let side = if norm(normal) > 0.000001 { unit(cross(normal,axis)) }
+               else { perpendicular(axis) }
+    let along = (d*d+(length-radius)*(length+radius))/(2.0*d)
+    // Factored triangle area keeps the height accurate near tangency.
+    let height = std.f32.sqrt((farthest-radius)*(farthest+radius)*
+                              (radius-nearest)*(radius+nearest))/(2.0*d)
+    let desired = advance(advance(vec(0.0,0.0,0.0),axis,along),side,height)
+    qmul(qfrom(weapon,desired),hand)
+}
+
+test "aim keeps reachable hand roll and turns the shortest way to a bent reach" {
+    let shoulder = vec(0.2,0.5,1.3)
+    let tip = vec(0.0,0.0,0.7)
+    let hand = qaxis(vec(0.0,0.0,1.0),0.7)
+    let close = advance(shoulder,vec(0.3,0.0,0.7),1.0)
+    let fixed = aim_weapon(shoulder,close,hand,tip,0.35,0.25)
+    assert fixed.z == hand.z && fixed.w == hand.w
+    let target = advance(shoulder,vec(1.0,0.0,0.0),1.0)
+    let aim = aim_weapon(shoulder,target,hand,tip,0.35,0.25)
+    let weapon = qrot(aim,tip)
+    let wrist = sub(target,weapon)
+    assert std.f32.abs(norm(sub(wrist,shoulder))-0.594) < 0.000001
+    assert std.f32.abs(weapon.y) < 0.000001 && weapon.z > 0.0
+    let up = vec(0.0,1.0,0.0)
+    let swung = qrot(qfrom(tip,weapon),qrot(hand,up))
+    assert norm(sub(qrot(aim,up),swung)) < 0.000001
+}
+
+test "aim handles collinear weapons, inner reach and impossible targets" {
+    let zero = vec(0.0,0.0,0.0)
+    let tip = vec(0.0,1.0,0.0)
+    let inner = aim_weapon(zero,tip,qid(),tip,0.4,0.2)
+    assert std.f32.abs(norm(sub(tip,qrot(inner,tip)))-0.2) < 0.000001
+    let far = aim_weapon(zero,vec(2.0,0.0,0.0),qid(),tip,0.4,0.2)
+    assert qrot(far,tip).x > 0.999999
+    let near = aim_weapon(zero,vec(0.1,0.0,0.0),qid(),tip,1.5,0.2)
+    assert qrot(near,tip).x < -0.999999
+    assert aim_weapon(zero,zero,qid(),tip,0.4,0.2).w == 1.0
+    assert aim_weapon(zero,tip,qid(),zero,0.4,0.2).w == 1.0
+}
